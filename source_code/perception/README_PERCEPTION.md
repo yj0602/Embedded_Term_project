@@ -17,6 +17,8 @@
 - `sim_adapter.py`: MuJoCo `render_camera()` RGB frame만으로 동일 JSON record 생성.
 - `sim_camera.py`: Team A MuJoCo `top_view` camera model을 OpenCV calibration으로 변환; cube state를 읽지 않음.
 - `sim_evaluate.py`, `vision_evaluate.py`: seeded simulation / held-out physical image error evaluation.
+- `policy_adapter.py`: ROS JSON 한 건을 현재 `CubeDetection(plane_xy_m, yaw_rad, captured_at_s)` 계약으로 안전하게 변환한다.
+- `LAB_CAMERA_VALIDATION.md`: 실습실 top camera 보정·오차·지연·가림 검증과 C handoff 기록 양식.
 - `requirements-perception.txt`: HSV/core dependency. `requirements-yolo-optional.txt`: 기존 YOLO checkpoint 재사용 시에만 설치.
 
 ## Detection logic
@@ -35,6 +37,12 @@
 ```
 
 Invalid는 `center_xyz_m=null`, `yaw_rad=null`, `valid=false`, `confidence=0`이다. C는 `valid`, timestamp age, frame, finite value를 확인한 뒤에만 FSM/IK에 전달해야 한다. B는 cached pose를 재발행하지 않는다.
+
+## 33D policy adapter
+
+`JsonCubeDetector(episode_origin_stamp_s)`는 `/pickplace/cube` JSON을 받아, 새롭고 유효한 `base_link` record만 `CubeDetection(plane_xy_m, yaw_rad, captured_at_s)`로 한 번 반환한다. `stamp_s`는 episode origin을 빼서 policy clock으로 바꾼다. 같은 image stamp의 반복, 역순 stamp, invalid/wrong-frame/nonfinite record는 `None`이므로 기존 `PolicyObservation`은 detection age만 증가시킨다.
+
+따라서 33D observation의 24–25 (normalized plane XY), 26–27 (`sin(4*yaw)`, `cos(4*yaw)`), 30 (valid), 31 (age)만 공통 모듈이 채운다. B adapter는 normalization, remaining time, joint/TCP 값, 6D action 계약을 바꾸지 않는다. 실습실 측정 절차와 CSV 기록 양식은 [LAB_CAMERA_VALIDATION.md](LAB_CAMERA_VALIDATION.md)를 따른다.
 
 ## PC: unit test와 MuJoCo evaluation
 
