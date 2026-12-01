@@ -110,3 +110,43 @@ foreach ($mode in @('basic', 'shaped')) {
 ```
 
 10,000 스텝 간격의 모델·리플레이 버퍼와 TensorBoard는 실행 폴더에 보존한다. 실패하면 마지막 저장 파일, 완료 에피소드 CSV, `policy_interrupted.zip`을 확인한다. 새 실행은 기존 로그 폴더를 덮어쓰지 않는다. [SB3 체크포인트](https://stable-baselines3.readthedocs.io/en/v2.8.0/guide/callbacks.html#checkpointcallback)
+
+## 성능 기반 파지 Curriculum (진행 중)
+
+기존 두 정책을 중앙 고정 배치에서 다시 재생했다. Basic은 IK가 94.7% 거부되어 팔이 멈췄다. Shaped는 큐브에 가장 가까울 때 기울기가 86°였고, 충돌로 기록된 827스텝은 모두 작업판이 아닌 shoulder–wrist 자기 충돌이었다. 두 정책 모두 파지 이전의 접근·정렬에서 실패했다.
+
+`train_grasp`는 여섯 단계를 개발용 Seed 22000대 평가로만 승급한다. 결정론적 평가를 통과하고 전체 통과율이 75% 이상인 평가가 두 번 연속 나와야 한다. 1~3단계는 짧은 시간 제한과 목표 달성·지속 충돌·IK 정체·큐브 밀림 종료를 쓴다. 4~6단계는 공식 30초와 `PlacementTracker`를 그대로 쓴다. 모든 단계에서 SAC가 낸 6D Action만 실행하며 33D Observation은 바뀌지 않는다.
+
+| 보상 문제 | 수정 |
+| --- | --- |
+| 파지 높이를 작업판에서 재서 큐브를 들면 접근 보상이 줄었다 | 큐브 밑면 기준으로 측정 |
+| 내려놓고 열면 파지·리프트 점수를 되돌려 냈다 | 지지 하강 이후 potential을 고정하고 목표 위에서는 리프트 점수 유지 |
+| 시작 높이에서 큐브로 수평 접근하도록 유도했다 | 큐브 위 정렬 이후에만 하강 보상 |
+| 하강 이득(2.3)보다 큐브 밀림 비용(5)이 커서 호버링했다 | 하강·닫기 보상을 분리하고 강화 |
+
+상태 potential의 변화량만 보상하므로 접촉이나 개폐를 반복해도 점수가 쌓이지 않는다. 마찰·질량·구동력은 바꾸지 않았다.
+
+새 보상에서 40 ms gSDE 실행은 18,000·24,000 스텝에 1단계를 100%로 통과했다. 2단계 파지는 아직 성공하지 못했다. 40 ms 프로필은 초당 명령 한계를 10 ms와 같게 환산했지만 학습 ZIP은 제어 설정 해시가 다르므로 10 ms 정책과 교체해 쓸 수 없다. 앞선 주기 비교에서 40 ms 참조 경로는 운반 중 접촉을 잃었으므로 4단계에서 다시 확인해야 한다. [실험 기록](source_code/experiments/grasp_curriculum_20261201/README.md)
+
+### 실행과 재개
+
+`source_code`에서 실행한다. `--run-dir`은 새 이름이어야 한다.
+
+```powershell
+& $python -B -u -m pick_place_sac.train_grasp --control-period-s 0.04 --run-dir outputs/rl/grasp_new
+& $python -B -u -m pick_place_sac.train_grasp --resume outputs/rl/grasp_new --run-dir outputs/rl/grasp_next --steps 240000
+# 리플레이 버퍼 없이 Git의 정책에서 2단계를 시작한다.
+$run = 'experiments/grasp_curriculum_20261201/v3_sde40'
+& $python -B -u -m pick_place_sac.train_grasp --resume $run --policy "$run/policy_resume.zip" --stage 2 --run-dir outputs/rl/grasp_git --steps 240000
+```
+
+### MuJoCo 시각화
+
+```powershell
+& $python -m pick_place_sac.visualize --preset shaped --hold
+& $python -m pick_place_sac.visualize --policy experiments/grasp_curriculum_20261201/v2_sde40/stage_1_passed.zip --stage 1 --episodes 3
+& $python -m pick_place_sac.visualize --preset basic --spawn random --seed 22003 --speed 2 --record outputs/rl/basic.mp4
+& $python -m pick_place_sac.visualize --diagnostic --speed 2
+```
+
+Space 일시정지, R 다시 시작, N 다음 에피소드, 위·아래 화살표로 속도를 조절한다. `--diagnostic`은 학습 정책이 아닌 스크립트 성공 동작이다. 시각화는 로봇에 연결하지 않는다.

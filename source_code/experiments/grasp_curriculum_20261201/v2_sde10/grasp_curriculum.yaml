@@ -1,0 +1,82 @@
+geometry:
+  grasp_offset_m: 0.014
+  pregrasp_height_m: 0.04985
+  grasp_height_m: 0.01485
+  approach_tolerance_m: 0.012
+  tilt_tolerance_deg: 25.0
+  yaw_tolerance_deg: 16.0
+  open_min_rad: 0.2
+  grasp_min_rad: 0.055
+  grasp_target_rad: 0.075
+  open_target_rad: 0.25
+  max_cube_shift_m: 0.01
+  floor_lift_m: 0.02
+  alignment_hold_s: 0.12
+  grasp_hold_s: 0.2
+  lift_hold_s: 0.3
+fixed_spawn:
+- 0.3
+- 0.0
+- 0.0
+stages:
+- name: approach
+  episode_s: 5.5
+- name: grasp
+  episode_s: 8.5
+- name: lift
+  episode_s: 11.0
+- name: full_fixed
+  episode_s: 30.0
+- name: narrow_xy
+  episode_s: 30.0
+  half_range:
+  - 0.01
+  - 0.02
+  - 0.0
+- name: official_distribution
+  episode_s: 30.0
+reward:
+  tcp_progress: 9.0
+  orientation: 8.0
+  jaw_readiness: 3.0
+  descent: 5.0
+  bilateral: 4.0
+  lift_height: 8.0
+  goal_progress: 12.0
+  alignment_bonus: 8.0
+  grasp_bonus: 14.0
+  lift_bonus: 20.0
+  time_per_s: 0.4
+  collision_per_s: 16.0
+  ik_per_s: 6.0
+  saturation_per_s: 3.0
+  failure_cost: 5.0
+  collision_abort_s: 0.18
+  ik_abort_s: 0.5
+training:
+  steps: 240000
+  seed: 12
+  workers: 6
+  eval_interval_steps: 12000
+  checkpoint_interval_steps: 12000
+  initial_random_steps: 1200
+  stage_warmup_steps: 6000
+  train_freq: 4
+  gradient_steps: 8
+  batch_size: 128
+  hidden_units:
+  - 128
+  - 128
+  learning_rate: 0.0003
+  discount_time_s: 3.0
+  buffer_size: 300000
+  use_sde: true
+  sde_sample_freq: 16
+  max_stale_evaluations: 8
+evaluation:
+  first_seed: 22000
+  trials_per_mode: 4
+  pass_fraction: 0.75
+  confirmations: 2
+  max_collision_rate: 0.02
+  max_ik_rejection_rate: 0.1

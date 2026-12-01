@@ -1,0 +1,10 @@
+{
+  "highest_stage_trained": 1,
+  "stages_passed": 0,
+  "stop_reason": "development_plateau",
+  "steps_completed": 48000,
+  "gradient_updates": 11936,
+  "training_and_evaluation_wall_s": 673.6559999999881,
+  "official_seeds_used": false,
+  "hardware_validated": false
+}

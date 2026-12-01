@@ -111,7 +111,7 @@ class EpisodeLog(BaseCallback):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("grasp_curriculum.yaml"))
+    parser.add_argument("--config", type=Path, help="defaults to grasp_curriculum.yaml or the resumed run")
     parser.add_argument("--policy-config", type=Path, default=Path("policy_control_training.yaml"))
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--steps", type=int)
@@ -120,20 +120,22 @@ def main():
     parser.add_argument("--control-period-s", type=float, help="experimental cadence recorded in the run profile")
     parser.add_argument("--resume", type=Path, help="continue a run folder in a new --run-dir, for --steps more transitions")
     parser.add_argument("--evaluate-run", type=Path, help="compare a saved policy using the chosen development stage")
-    parser.add_argument("--stage", type=int, choices=range(1, 7), default=1, help="stage for --evaluate-run")
-    parser.add_argument("--policy", type=Path, help="override ZIP for --evaluate-run")
+    parser.add_argument("--stage", type=int, choices=range(1, 7), help="stage for --evaluate-run, or for --resume with --policy")
+    parser.add_argument("--policy", type=Path, help="override the ZIP for --evaluate-run or --resume")
     args = parser.parse_args()
-    config = load_config(args.config)
-    training, evaluation = config["training"], config["evaluation"]
-    if evaluation["first_seed"] < 1000:
-        parser.error("Development seeds must be at least 1000")
+    if not args.evaluate_run and bool(args.policy) != bool(args.stage):
+        parser.error("Give both --policy and --stage to resume from another archive")
+    if args.policy and not (args.evaluate_run or args.resume):
+        parser.error("--policy needs --evaluate-run or --resume")
     torch.set_num_threads(1)
     if args.evaluate_run:
         args.run_dir.mkdir(parents=True, exist_ok=False)
+        config = load_config(args.config or Path("grasp_curriculum.yaml"))
+        evaluation = config["evaluation"]
         profile = args.evaluate_run / "policy_control.yaml"
         policy = SACInference(args.policy or args.evaluate_run / "policy_best.zip")
         policy.verify_control_profile(control_digest(profile))
-        with stage_env(args.stage, config, profile) as env:
+        with stage_env(args.stage or 1, config, profile) as env:
             summary, rows = validate(policy.model, env, evaluation)
         write_json(args.run_dir / "summary.json", summary)
         for row in rows:
@@ -150,12 +152,16 @@ def prepare(args, parser):
     state = None
     if source:
         state = json.loads((source / "state.json").read_text(encoding="utf-8"))
+        if args.policy:
+            state.update(stage=args.stage, promoted=True, confirmations=0)
         if state["stage"] > 6:
             parser.error("Every development stage has already passed")
-    config_path = source / "grasp_curriculum.yaml" if source else args.config
+    config_path = args.config or (source / "grasp_curriculum.yaml" if source else Path("grasp_curriculum.yaml"))
     profile_path = source / "policy_control.yaml" if source else args.policy_config
     config = load_config(config_path)
     training = config["training"]
+    if config["evaluation"]["first_seed"] < 1000:
+        parser.error("Development seeds must be at least 1000")
     if args.workers is not None:
         training["workers"] = args.workers
     workers, frequency, interval = training.get("workers", 1), training["train_freq"], training["eval_interval_steps"]
@@ -242,16 +248,18 @@ def train(args, parser):
             env = make_vector_env(workers, stage, config, profile)
             stack.callback(env.close)
             if state:
-                model = SAC.load(args.resume / "policy_resume.zip", env=env, device="cpu")
+                model = SAC.load(args.policy or args.resume / "policy_resume.zip", env=env, device="cpu")
+                # Optimizer settings may follow a revised configuration. Network shapes cannot.
+                model.gradient_steps, model.batch_size = training["gradient_steps"], training["batch_size"]
                 if model.pick_place_control_sha256 != digest:
                     raise ValueError("The resumed policy uses a different control profile")
                 model.tensorboard_log = str(folder / "tensorboard")
-                buffer = pickle.loads((args.resume / "replay_resume.pkl").read_bytes())
-                # A changed worker count needs a differently shaped buffer.
-                if buffer.n_envs == workers:
-                    model.replay_buffer = buffer
-                else:
-                    model.replay_buffer.reset()
+                # A promoted stage starts with fresh transitions, and a changed worker
+                # count needs a differently shaped buffer.
+                if not state["promoted"]:
+                    buffer = pickle.loads((args.resume / "replay_resume.pkl").read_bytes())
+                    if buffer.n_envs == workers:
+                        model.replay_buffer = buffer
             else:
                 model = build_model(env, training, seed, folder, raw.control_period_s)
                 model.pick_place_contract = CONTRACT
@@ -275,6 +283,9 @@ def train(args, parser):
                     updates, model.gradient_steps = model.gradient_steps, 0
                     learn(min(training.get("stage_warmup_steps", workers), limit - model.num_timesteps))
                     model.gradient_steps = updates
+                    if "stage_entropy_coefficient" in training:
+                        with torch.no_grad():
+                            model.log_ent_coef.fill_(float(np.log(training["stage_entropy_coefficient"])))
                 gate = Promotion(evaluation["pass_fraction"], evaluation["confirmations"])
                 best = None
                 stale = 0

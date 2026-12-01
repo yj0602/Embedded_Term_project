@@ -26,14 +26,15 @@ reward:
   tcp_progress: 9.0
   orientation: 8.0
   jaw_readiness: 3.0
-  descent: 5.0
+  descent: 12.0
+  closing: 8.0
   bilateral: 4.0
   lift_height: 8.0
   goal_progress: 12.0
   alignment_bonus: 8.0
   grasp_bonus: 14.0
   lift_bonus: 20.0
-  time_per_s: 0.4
+  time_per_s: 0.8
   collision_per_s: 16.0
   ik_per_s: 6.0
   saturation_per_s: 3.0
@@ -48,6 +49,8 @@ training:
   checkpoint_interval_steps: 12000
   initial_random_steps: 1200
   stage_warmup_steps: 6000
+  # Renew exploration when the objective changes.
+  stage_entropy_coefficient: 0.05
   train_freq: 4
   gradient_steps: 8
   batch_size: 128

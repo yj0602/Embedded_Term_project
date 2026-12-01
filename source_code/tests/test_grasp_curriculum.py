@@ -46,6 +46,14 @@ class PotentialTests(unittest.TestCase):
             self.assertTrue(np.all(np.diff(values) > 0.5), (stage, values))
         self.assertGreater(total(ALIGNED, 1), total(far, 1))
 
+    def test_descent_and_closing_leave_no_hover_optimum(self):
+        heights = np.linspace(GEO["pregrasp_height_m"], GEO["grasp_height_m"], 15)
+        down = [total(replace(ALIGNED, height=h, tilt=0.15, lateral=0.003), 2) for h in heights]
+        self.assertTrue(np.all(np.diff(down) > 0.1), np.diff(down))
+        self.assertGreater(down[-1] - down[0], 2 * WEIGHTS["failure_cost"] * 0.8)
+        closing = [total(replace(LOW_OPEN, opening=o), 2) for o in np.linspace(0.25, 0.075, 10)]
+        self.assertTrue(np.all(np.diff(closing) > 0.1), np.diff(closing))
+
     def test_sideways_approach_at_board_height_scores_below_the_route_above(self):
         beside = replace(ALIGNED, lateral=0.03, height=0.015, pregrasp_distance=0.046, grasp_distance=0.03)
         above = replace(beside, height=GEO["pregrasp_height_m"], pregrasp_distance=0.03)
@@ -53,7 +61,7 @@ class PotentialTests(unittest.TestCase):
 
     def test_lifting_does_not_repay_approach_terms(self):
         before, after = (grasp_potentials(m, 3, GEO, WEIGHTS) for m in (HELD, LIFTED))
-        for key in ("tcp_progress", "orientation", "jaw_readiness", "descent", "bilateral"):
+        for key in ("tcp_progress", "orientation", "jaw_readiness", "descent", "closing", "bilateral"):
             self.assertAlmostEqual(before[key], after[key], places=9)
 
     def test_lowering_over_the_goal_keeps_lift_credit(self):

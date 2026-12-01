@@ -29,7 +29,6 @@ def grasp_potentials(m, stage, geometry, weights):
     near = float(np.exp(-distance / 0.060))
     open_quality = np.exp(-((m.opening - geometry["open_target_rad"]) / 0.12) ** 2)
     hold_quality = np.exp(-((m.opening - geometry["grasp_target_rad"]) / 0.12) ** 2)
-    readiness = (1.0 - descent ** 2) * open_quality + descent ** 2 * hold_quality
     carrying = float(m.bilateral and m.airborne)
     lift = float(np.clip(m.clearance / 0.045, 0, 1))
     # Lowering over the goal keeps its lift credit while travelling elsewhere does not.
@@ -37,7 +36,9 @@ def grasp_potentials(m, stage, geometry, weights):
     return {
         "tcp_progress": weights["tcp_progress"] * np.exp(-distance / 0.055),
         "orientation": weights["orientation"] * orientation * (0.4 + 0.6 * near),
-        "jaw_readiness": weights["jaw_readiness"] * readiness * near,
+        # Opening matters until the jaws surround the cube. Closing matters only there.
+        "jaw_readiness": weights["jaw_readiness"] * (1.0 - descent ** 4) * open_quality * near,
+        "closing": weights.get("closing", 0.0) * descent ** 4 * hold_quality,
         "descent": weights.get("descent", 0.0) * descent,
         "bilateral": weights["bilateral"] * float(m.bilateral and stage >= 2) * centered,
         "lift_height": weights["lift_height"] * max(lift, over_goal) * carrying * float(stage >= 3),

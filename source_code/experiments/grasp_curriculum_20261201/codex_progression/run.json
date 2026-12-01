@@ -1,0 +1,50 @@
+{
+  "contract": "pick-place-obs33-action6-v1",
+  "spawn_mode": "fixed",
+  "fixed_spawn": [
+    0.3,
+    0.0,
+    0.0
+  ],
+  "reward_mode": "shaped",
+  "seed": 12,
+  "steps_requested": 120000,
+  "hardware_validated": false,
+  "evaluation": {
+    "seed": 22000,
+    "episodes": 3
+  },
+  "control_period_s": 0.01,
+  "command_latency_s": 0.0,
+  "effective_joint_low_rad": [
+    -1.91986,
+    -1.74532,
+    -1.69,
+    -1.65806,
+    -2.74384,
+    -0.17453
+  ],
+  "effective_joint_high_rad": [
+    1.91986,
+    1.74532,
+    1.69,
+    1.65806,
+    2.8412,
+    1.74532
+  ],
+  "effective_xyz_step_m": [
+    0.0031999999999999997,
+    0.0031999999999999997,
+    0.002
+  ],
+  "effective_joint_step_rad": [
+    0.047999999999999994,
+    0.047999999999999994,
+    0.047999999999999994,
+    0.04,
+    0.032,
+    0.032
+  ],
+  "controller_config_sha256": "ee94ad47344756a4fedb6f450f27ec7ac18e410b5753671f72d388283e6337a1",
+  "source_sha256": "ad1f267d8d25ea650f6829f6fe8ef13ab4af6cb1c060f0e2d88598ceb50588ab"
+}
