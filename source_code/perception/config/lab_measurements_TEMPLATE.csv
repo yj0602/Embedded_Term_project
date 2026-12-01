@@ -1,0 +1,2 @@
+trial_id,image_file,backend,lighting,occlusion,board_x_m,board_y_m,board_yaw_deg,pred_x_m,pred_y_m,pred_yaw_deg,position_error_mm,yaw_error_deg,captured_at_s,received_at_s,processing_ms,valid,confidence,notes
+example_001,trial_001.png,hsv,normal,none,0.300,0.000,0,0.000,0.000,0,0,0,0,0,0,0,0.0,replace_example
