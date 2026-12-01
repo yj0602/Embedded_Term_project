@@ -303,3 +303,137 @@ Set-Location .\source_code
 ```
 
 [요약 CSV](source_code/outputs/pick_place/full_diagnostics/summary.csv), [목표 IK CSV](source_code/outputs/pick_place/full_diagnostics/goal-ik.csv), [빈 손 경로 CSV](source_code/outputs/pick_place/full_diagnostics/empty-path.csv), [중앙 배치 트레이스](source_code/outputs/pick_place/full_diagnostics/central-placement.csv), [중앙 전체 MP4](source_code/outputs/pick_place/full_diagnostics/central.mp4)를 저장했다. 같은 폴더에 각 배치 트레이스와 단계별 Top·Front PNG가 있다. 중앙 영상은 1280 × 480, 25 fps, 485프레임으로 디코딩을 확인했다. 자동 테스트 21개와 기존 Push 회귀가 통과했고, 제공 모델·자산 316개는 원본 ZIP과 일치했다. 실물 점검은 [REAL_ROBOT_CHECKLIST.md](REAL_ROBOT_CHECKLIST.md)에 정리했다.
+
+## 5D·6D 정책 직접 제어 비교
+
+2026-12-01(KST)에 기존 가상환경에서 실시했다. `PolicyPickPlaceEnv`는 기존 진단 Gym 환경을 상속하고, `ActionController`가 큐브 정보나 단계 없이 정규화 Action을 관절 위치 목표로 변환한다. 기존 `PlacementTracker`는 물리 서브스텝마다 성공·시간 제한만 판정한다. 정책용 관측은 이번 단계의 로봇 상태 15차원이고 보상은 0.0이다. 진단에서 재사용한 IK는 기본 파라미터를 유지하고 선택적인 한계·반복·허용 오차를 인자로 받는다.
+
+두 모드 모두 각 성분의 양·음 입력이 관측된 로봇 동작에 반영됐다. 6D에서는 flex 제어도 직접 확인했다. 6회 입력을 반복한 검사에서 6D의 −X에 4회, +Z에 2회 IK 거부가 있었지만 그 방향으로 실제 위치 변화는 있었다. 그리퍼 명령은 팔 IK 거부와 독립적으로 적용하는 것을 테스트했다.
+
+| 검사 | 5D | 6D |
+| --- | --- | --- |
+| 중앙·네 모서리 정적 점 IK | 40/40 | 40/40 |
+| 목표 중심 Z 9·25·55·80 mm 정적 IK | 4/4 | 4/4 |
+| 중앙 `(0.300, 0)` 연속 경로 | 초기 상승 중 큐브–이동 턱 접촉으로 중단 | 8/8 waypoint |
+| 가까운 모서리 `X=0.270, Y=±0.060` | 양쪽 8/8 | 양쪽 8/8 |
+| 먼 모서리 `X=0.330, Y=±0.060` 직행 | 접근 중 큐브–이동 턱 접촉 | 접근 중 큐브–이동 턱 접촉 |
+| 먼 모서리 Z 95 mm 경유 | 실제 관절이 소프트웨어 한계를 약 0.015 rad 넘어서 중단 | 양쪽 9/9 |
+
+정적 점 IK는 여러 시드에서 해의 존재를 조사했다. 5D가 물리 실행 중 정적 표와 같은 flex를 선택한다는 뜻은 아니다. 연속 경로는 실제 Actuator 목표, 물리 적분 및 접촉 검사를 사용한 빈 손 재생이며, 로봇이나 큐브의 자세를 스텝 중에 직접 변경하지 않았다. 낮은 접근 표본에서는 정규화 Action을 ±0.4로 제한했다. 더 빠른 중앙 초기 시험에서는 6D에서 이동 턱–판 접촉이 나타났고 감속 재생에서는 사라졌다.
+
+6D에서 통과한 경로의 waypoint 오차는 최대 약 1.98 mm, 최대 IK 잔차는 약 0.0099 mm, 50 ms의 실제 관절 변화 최대값은 약 0.109 rad였다. 95 mm 경로의 실제 관절 위치는 설정 한계를 약 0.00014 rad 초과한 가장자리 표본이 있었다. 이는 진단의 0.001 rad 허용차 이내이며 실물 제어 여유로 사용해서는 안 된다. `path-*.csv`는 구간 요약, `trace-*.csv`는 스텝별 IK·관절 목표/실제값·접촉을 기록한다. 동일한 물리 검증에서 6D가 중앙과 먼 모서리에서 더 많은 경로를 완료했으므로 6D를 우선 후보로 사용한다. 새 제어기로 큐브를 들고 운반하는 실험은 이 비교 범위에 포함되지 않았다.
+
+기존 Seed 0~9 로그는 성공 5회다. Seed 2·3·4·5·9는 모두 양쪽 파지와 리프트 이후 운반 중 접촉력 기준을 잃었다. 이탈 시 TCP 상대 변위 약 10.3–11.3 mm, 큐브 최저점 여유 약 31.2–31.9 mm, 판 지지력 0 N이었다. 이 다섯 회의 종료 원인은 IK·초기 파지·해제 실패와 구분했다. 중단 이후 낙하는 확인하지 않았다. [Seed 원인 CSV](source_code/outputs/pick_place/policy_control/legacy-seed-analysis.csv)
+
+```powershell
+$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
+Set-Location .\source_code
+& $python -B -m pick_place_sac.diagnose_policy
+& $python -B -m unittest discover -s tests -v
+& $python -B -X faulthandler -u .\run_on_cpu.py --mode inspect
+```
+
+추가 5개를 포함해 자동 테스트 26개 및 Push 회귀 검사를 통과했다. 결과와 실물 보정·메시지 요구사항은 [실물 인계](POLICY_CONTROL_HANDOFF.md)에 정리했다.
+
+## 6D 정책 환경 및 전체 물리 검증
+
+2026-12-01(KST)에 `PolicyPickPlaceEnv`의 정책 관측, 기본·개선 보상 및 종료 경로를 완성했다. 기본 6D는 `[ΔX, ΔY, ΔZ, Δroll, Δflex, gripper_target]`이고 기존 5D는 `action_dim=5`로 생성한다. 두 모드 모두 정규화 `float32` Action을 받는다. 6D는 손목 두 축과 그리퍼를 정책이 직접 제어한다. IK는 정책이 요청한 TCP와 손목에서 팔 관절 목표를 계산한다. 어떤 단계에서도 성공 이력, 접촉, 큐브 위치가 제어기 명령을 덮어쓰지 않는다. 모델과 기존 Push 코드, `PlacementTracker`는 기존 버전을 사용한다.
+
+`reset()`은 기존 난수 배치와 준비 자세를 적용하고 성공 이력과 센서 캐시를 초기화한다. `step()`은 Action을 변환한 뒤 2 ms 물리 tick마다 배치 이력을 갱신한다. 6D 기본 간격은 10 ms이고 5D 비교 기본은 종전 50 ms다. 6D에서 50 ms 비교 재생은 운반 중 그립을 잃었고 10 ms는 중앙 전체 동작을 완료하여 기본값을 10 ms로 잡았다. 물리 30초는 두 모드에 공통이며 각각 최대 3,000, 600개 정책 스텝에 해당한다. 성공 또는 작업판 이탈·낙하는 `terminated`이며 시간 제한은 `truncated`다. 성공에는 양 턱 파지·리프트·운반·지지 하강 이력과 완전 해제, 작업판 지지, 목표 내부의 네 밑면 꼭짓점을 포함한 상태의 연속 2초 유지가 필요하다.
+
+관측은 정규화된 `float32[33]`이다. 관절 위치·속도·적용 명령과 FK, 목표 위치, 시간 및 카메라 추정값을 받는다. 기본 시뮬레이션 검출기는 Top 카메라에서 형상 가림을 반영한 이상적인 가시 실루엣을 얻고 큐브 중심의 기준 평면에 투영한다. 큐브 Z나 실제 공중 XY를 복원하는 센서가 아니므로 공중에 있을 때 시차 오차가 생길 수 있다. 미검출 또는 오래된 프레임은 0값과 무효 마스크로 표현한다. 실제 큐브 자세와 바닥·턱 접촉력은 보상·성공 판정·진단 로그에서 사용한다. [관측 배열과 실물 연동](INTERFACE.md)
+
+Seed 0~9의 정지 초기 배치에서는 10개 모두 검출됐다. 시뮬레이터 정답과 비교한 최대 초기 XY 오차는 0.641 mm, 정사각형 대칭을 적용한 최대 yaw 오차는 2.035°였다. 이 수치는 이상적인 Top 가시 마스크의 첫 관측에 해당한다.
+
+| 보상 모드 | 항목 |
+| --- | --- |
+| `basic` (기본값) | TCP–큐브 거리와 큐브–목표 XY 거리의 스텝별 오차 개선에 보상한다. 시간, 간섭, 성공, 낙하·이탈, 시간 초과 점수를 공통으로 적용한다. 밀어서 목표에 가까워져도 거리 점수는 발생할 수 있으며 물리적 파지·리프트가 없으면 공식 성공은 발생하지 않는다. |
+| `shaped` | 기본 보상에 파지 전 정렬, 양 턱 접촉이 유지되는 동안 리프트 높이 변화, 운반 후 밑면 초과량 개선, 최장 연속 유지시간 증가를 더한다. 파지·리프트·운반·지지 하강 이력은 최초 전환에 한 번만 보상한다. |
+
+`reward_mode="basic"` 또는 `"shaped"`로 같은 환경과 배치에서 비교한다. 시뮬레이션 후보 주기, 증분, TCP·관절·그리퍼 범위, IK 허용 오차, 검출 주기·관측 정규화와 보상 가중치는 [policy_control.yaml](source_code/policy_control.yaml)에 둔다. 10 ms 도달 여부, 실제 명령 추종, 그리퍼 한계, 카메라 지연 및 카메라 평면 보정은 실물 계측 후 결정한다.
+
+### 실제 큐브 제어 검증
+
+`diagnose_policy_task.py`는 기존 진단을 별도 환경에서 실행해 관절 목표를 기록하고 FK로 TCP·손목·그리퍼 목표를 계산한다. 새 정책 환경에서는 기록을 정규화된 6D Action으로 변환하여 `step(action)`만 호출한다. 고정 배치는 진단용 `reset(options=...)`으로 지정한다. 테스트 중 큐브 위치나 접촉을 강제로 바꾸지 않았다.
+
+| 초기 배치 | 정책 스텝 | 물리 결과 |
+| --- | --- | --- |
+| 중앙 `(0.285, 0, 0°)` | 10 ms | **19.382 s 성공**, 완전 해제 후 2.000 s 유지. 최종 큐브 중심 XY `(0.39321, 0.00437) m`, 바닥 지지 약 0.108 N, 그리퍼 0.550 rad, 로봇 접촉 없음. IK 거부 및 간섭 0회. 최대 TCP 추종 오차 0.994 mm. |
+| `+15°`, `-15°`, `+30°` | 10 ms | 세 배치에서 파지·리프트 후 운반 중 양 턱 지지를 잃었다. 기록된 참조 경로가 운반에서 중단됐으며 유지시간 0초로 시간 제한에 도달했다. |
+| 동일 중앙 | 50 ms | 파지와 리프트 후 12.450 s에 운반 중 턱 접촉 기준이 처음 깨졌다. 하강·개방 명령까지 실행했으나 큐브는 목표 밖에 남아 30초에 종료했다. 최대 TCP 추종 오차 9.825 mm. |
+
+[10 ms 배치 요약](source_code/outputs/pick_place/policy_task/summary.csv) · [중앙 스텝별 Action 및 접촉 CSV](source_code/outputs/pick_place/policy_task/central-actions.csv) · [중앙 최종 Top 이미지](source_code/outputs/pick_place/policy_task/central-final-top_view.png) · [중앙 최종 Front 이미지](source_code/outputs/pick_place/policy_task/central-final-front_view.png) · [50 ms 비교](source_code/outputs/pick_place/policy_task_50ms/summary.csv)
+
+중앙 배치를 `basic`과 `shaped`로 각각 재생하여 1,939개 스텝의 Action·물리 로그가 동일함을 확인했다. 누적 보상은 각각 23.9123, 30.6445였다. 점수 차이는 보상 항목과 가중치의 결과이며 정책 성능 비교에는 별도 학습과 평가가 필요하다. 중앙 장면의 오프스크린 Top·Front PNG 28개를 저장하고 640×480으로 디코딩했다. [개선 보상 요약](source_code/outputs/pick_place/policy_task_shaped/summary.csv) · [개선 보상 항목별 로그](source_code/outputs/pick_place/policy_task_shaped/central-actions.csv)
+
+### Seed 0~9 운반 실패 분석
+
+기존 진단을 다시 실행해 성공 5개와 같은 실패 Seed 2·3·4·5·9를 재현했다. 저장된 관절 위치에서 FK를 다시 계산해 TCP 좌표의 큐브 위치, 6 mm 뒤의 턱 표면 재료점 간 투영 간격, 아래 방향 기준 TCP 기울기를 구했다. 속도는 연속 로그의 TCP 좌표 차이를 물리 시간 차이로 나눈 값이다. 당시 중단 시 큐브는 작업판에서 31.2–31.9 mm 떠 있었고 바닥 지지력은 0 N이었다.
+
+| Seed | 중단 시각 (s) | TCP 상대 이동 (mm) | 고정/이동 턱 힘 (N) | TCP 기울기 (°) | 중단 시 TCP 속도 (mm/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 15.066 | 10.71 | 0.0053 / 0.0193 | 26.3 | 22.1 |
+| 3 | 14.072 | 11.31 | 0.0158 / 0.0212 | 20.2 | 0.5 |
+| 4 | 14.214 | 10.32 | 0.0098 / 0.0200 | 20.5 | 10.0 |
+| 5 | 14.284 | 10.40 | 0.0125 / 0.0188 | 20.8 | 16.0 |
+| 9 | 15.196 | 10.70 | 0.0119 / 0.0182 | 27.1 | 15.4 |
+
+모든 중단 표본에서 고정 턱 힘이 0.02 N 미만이었다. 실제 그리퍼 각도는 운반 시작 약 0.075 rad에서 0.0552 rad로 줄었고 투영 간격은 약 24.94 mm에서 23.57 mm로 줄었다. 손목 roll은 중단 시 약 0.047 rad, flex는 1.34–1.48 rad였다. TCP 상대 이동 2 mm에 처음 도달한 시점의 속도는 6.2–66.7 mm/s로 분산되어 있다. 기록은 운반 중 상대 이동과 양 턱 지지 상실을 보여준다. 손목 기울기, 파지 깊이, 속도 각각의 인과는 단독 비교가 필요하다. 원래 다섯 배치의 진단은 접촉 상실 즉시 중단했으므로 당시 낙하까지는 관측하지 않았다. 마찰, 질량, Actuator 힘 설정은 기존 값을 사용했다. [측정 시계열](source_code/outputs/pick_place/policy_task/legacy-slip-trace.csv) · [시드별 측정 요약](source_code/outputs/pick_place/policy_task/legacy-slip-summary.csv) · [기존 진단 회귀](source_code/outputs/pick_place/full_diagnostics_policy_regression/summary.csv)
+
+### 재현 명령
+
+```powershell
+$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
+Set-Location .\source_code
+& $python -B -m unittest discover -s tests -v
+& $python -B -m pick_place_sac.diagnose_policy_task --images --extra-trials
+& $python -B -m pick_place_sac.diagnose_policy_task --reward-mode shaped --output-dir outputs/pick_place/policy_task_shaped
+& $python -B -m pick_place_sac.diagnose_policy_task --compare-50ms --output-dir outputs/pick_place/policy_task_50ms
+& $python -B -m pick_place_sac.diagnose_policy --output-dir outputs/pick_place/policy_control_current
+& $python -B -m pick_place_sac.diagnose_place --seeds --output-dir outputs/pick_place/full_diagnostics_policy_regression
+& $python -B .\run_on_cpu.py --mode inspect
+```
+
+50 ms 비교 명령은 중앙 배치 실패를 종료 코드 1로 반환한다. 회귀와 상세 결과는 각각의 출력 폴더에 저장된다.
+
+자동 테스트 34개가 통과했다. Gymnasium 검사와 SB3 환경 검사, CPU SAC 객체 생성, Seed 0~9의 두 모드 무작위 Action 및 관측 dtype·범위, 검출 누락·만료, 보상 합계, 30초 제한, 작업판 이탈·낙하, 공식 배치 성공·실패 경계가 포함된다. SAC 학습 스텝은 0이다. 기존 배치 진단 14개 결과는 이전 CSV와 동일했고 Push 검사에서 세 배치와 보상 합계를 재확인했다. 5D·6D의 방향별 Action 검사 10·12개가 각각 통과했다. 기본 주기별 경로 진단에서 6D는 중앙과 네 모서리의 40/40 waypoint를 통과했다. 5D는 기존 중앙 초기 충돌과 먼 모서리 접근 제약을 재현했다. 두 기본 주기가 다르므로 경로 차이에서 Action 차원 효과만 분리할 수 없다. [제어 검사 로그](source_code/outputs/pick_place/policy_control_current)
+
+이번 변경은 `policy_env.py`, `observation.py`, `reward.py`, `policy_control.yaml`, 새 `diagnose_policy_task.py`, 진단 보조 함수 `diagnose_grasp.py`와 `diagnose_policy.py`, 새 `tests/test_policy_env.py`에 적용했다. 인터페이스와 실물 후보값은 [INTERFACE.md](INTERFACE.md) 및 [POLICY_CONTROL_HANDOFF.md](POLICY_CONTROL_HANDOFF.md)에 기록했다.
+
+## SAC 확인 학습과 실물 입력 Dry-run
+
+2026-12-01(KST)에 Pick-and-place 전용 `train.py`와 `evaluate.py`를 추가했다. 12주차의 SAC `MlpPolicy`, Monitor, TensorBoard, CheckpointCallback, 저장 후 결정론적 평가 방식과 주요 기본 하이퍼파라미터를 사용했다. 초기에 가중치 갱신을 확인할 수 있도록 warm-up을 128스텝으로 설정했다. 타임아웃은 물리 30초의 유한 과제 종료이며 SAC 버퍼가 그 이후 상태를 부트스트랩하지 않도록 했다. [SAC API](https://stable-baselines3.readthedocs.io/en/v2.8.0/modules/sac.html) · [Monitor API](https://stable-baselines3.readthedocs.io/en/v2.8.0/common/monitor.html)
+
+초기 Curriculum은 `pick_place_sac_config.yaml`의 `fixed` 모드다. 모든 reset에 `base_link` 기준 `X=0.300 m, Y=0.000 m, yaw=0 rad`를 적용한다. `random` 모드는 기존 무작위 초기화를 사용한다. 두 모드는 준비 자세, 성공과 보상, 6D Action과 33D Observation을 동일하게 사용한다. 학습 환경, 평가 환경, 기존 진단은 각각 실행한다.
+
+| CPU 확인 학습 | basic | shaped |
+| --- | ---: | ---: |
+| 수집한 전이 | 512 | 512 |
+| SAC 갱신 | 384 | 384 |
+| Actor 최대 가중치 변화 절댓값 | 0.024267 | 0.029135 |
+| ZIP 저장·로드 후 결정론적 Action 최대 차이 | 0 | 0 |
+| Seed 12000 결정론적 평가 | 0/1, 30초 제한 | 0/1, 30초 제한 |
+| 최종 큐브–목표 XY 거리 | 90.0 mm | 90.0 mm |
+
+확인 학습에서는 한 에피소드가 끝나기 전 512스텝에 멈춰 Monitor CSV에 헤더만 있다. 버퍼 전이 수와 갱신 횟수는 `metrics.json`에 기록했다. 결정론적 평가에서는 두 모델 모두 파지·리프트 이력이 없었다. 기본 보상 정책을 같은 조건으로 다시 평가해 결과 CSV와 JSON의 바이트 일치를 확인했다. [basic 실행 폴더](source_code/outputs/pick_place/sac/smoke_basic_20261201) · [shaped 실행 폴더](source_code/outputs/pick_place/sac/smoke_shaped_20261201)
+
+`inference.py`는 33개 정규화 관측에서 6개 Action을 반환한다. 별도 프로세스에서 MuJoCo와 ROS 모듈을 불러오지 않고 두 ZIP을 로드해 추론했다. `dry_run.py`는 준비 자세에서 생성한 관측과 합성 센서 기록 JSON을 각각 처리했다. 두 경로에서 모델 IK가 후보 관절 목표를 계산했고 잔차는 약 0.0035 mm였다. 로컬 물리 시간은 0.0 s였고 하드웨어 출력은 false였다. 실제 관절·카메라 스트림과 실물 모터 명령은 검증 대상에서 제외했다. [합성 기록 입력](source_code/outputs/pick_place/sac/smoke_shaped_20261201/synthetic_feedback.json) · [기록 입력 Dry-run 결과](source_code/outputs/pick_place/sac/smoke_shaped_20261201/dry_run_recorded.json) · [실물 연동 절차](SAC_ROBOT_DRY_RUN.md)
+
+```powershell
+$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
+Set-Location .\source_code
+& $python -B -m pick_place_sac.train --steps 512 --reward-mode basic --run-dir outputs/pick_place/sac/lab_basic
+& $python -B -m pick_place_sac.train --steps 512 --reward-mode shaped --run-dir outputs/pick_place/sac/lab_shaped
+& $python -B -m pick_place_sac.evaluate --run-dir outputs/pick_place/sac/lab_shaped --episodes 1 --seed 12000
+& $python -B -m pick_place_sac.dry_run --run-dir outputs/pick_place/sac/lab_shaped
+& $python -B -m unittest discover -s tests -v
+& $python -B .\run_on_cpu.py --mode inspect
+```
+
+자동 테스트 36개와 Push 회귀가 통과했다. 기존 시뮬레이션 환경 및 모델과 성공 판정의 소스는 이번 작업에서 수정하지 않았다. [실물 후보값과 측정 항목](SAC_ROBOT_DRY_RUN.md#실습실에서-기록-프레임으로-확인)
+
+## B 인식과 SAC 파이프라인 통합
+
+B의 MuJoCo 카메라 어댑터는 기존 환경의 큐브 길이 속성 `cube_side_length_m`을 읽도록 호출부와 테스트를 수정한 후 병합했다. 기존 인식 문서는 그대로 유지했다. 실제 렌더링 영상의 HSV 검사에서 Seed 0–9 모두 검출됐고 XY RMSE는 1.196 mm, yaw RMSE는 1.811°였다. 실물 보정이나 ROS 연결 수치가 아니라 MuJoCo 렌더링 결과다. [B 인식 문서](source_code/perception/README_PERCEPTION.md)
+
+재현용 `smoke_shaped` ZIP과 예제 JSON·설정만 [예제 폴더](source_code/examples/smoke_shaped/README.md)에 포함했다. 학습 로그와 시각화는 로컬 `outputs/`에 있다. 동봉 정책은 실물 명령 발행에 사용하지 않는다. [실습실 Windows 실행](README.md#실습실-windows-환경과-dry-run)

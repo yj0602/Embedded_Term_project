@@ -1,0 +1,21 @@
+# Pipeline defaults for an initial simulation run. Training scale and hardware timing are provisional.
+curriculum:
+  mode: fixed
+  fixed_spawn: [0.300, 0.000, 0.000]  # base_link X, Y in m, yaw in rad
+training:
+  steps: 512
+  seed: 12
+  learning_rate: 0.0003
+  buffer_size: 100000
+  learning_starts: 128
+  batch_size: 256
+  gamma: 0.99
+  tau: 0.005
+  ent_coef: auto_0.1
+  train_freq: 1
+  gradient_steps: 1
+  network_architecture: [128, 128]
+  checkpoint_frequency: 10000
+evaluation:
+  seed: 12000
+  episodes: 1

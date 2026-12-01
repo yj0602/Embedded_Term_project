@@ -52,6 +52,8 @@ def write_csv(path, rows):
 
 
 def save_views(env, folder, label):
+    if env.render_mode != "rgb_array":
+        return
     import cv2
 
     for camera in CAMERAS:
