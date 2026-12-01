@@ -1,0 +1,5 @@
+# PC Python 3.12: matches the team's existing NumPy/OpenCV versions.
+# Jetson: keep the course NVIDIA torch/torchvision and GStreamer OpenCV.
+numpy==1.26.4
+opencv-python==4.11.0.86
+ultralytics==8.3.253
