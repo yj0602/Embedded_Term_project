@@ -131,6 +131,11 @@ class DiagnosticControl:
         bottom = position[2] - np.abs(rotation[2]) @ self.model.geom_size[cube]
         return position, float(bottom)
 
+    def _geom_label(self, geom):
+        """Robot collision meshes are unnamed, so report the body that owns them."""
+        name = self.model.geom(geom).name
+        return name or f"body:{self.model.body(self.model.geom_bodyid[geom]).name}"
+
     def contacts(self):
         """Return active contact forces and collision geom pairs at this sample."""
         cube, floor = self.env._cube, self.env._floor
@@ -157,7 +162,7 @@ class DiagnosticControl:
                     result[f"{side}_geoms"].add(self.model.geom(other).name)
                     continue
             if cube in pair or any(self.model.geom_bodyid[g] in self.robot_bodies for g in pair):
-                result["interference"].add(tuple(sorted(self.model.geom(g).name for g in pair)))
+                result["interference"].add(tuple(sorted(self._geom_label(g) for g in pair)))
         return result
 
 

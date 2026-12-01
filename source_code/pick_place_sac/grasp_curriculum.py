@@ -7,26 +7,42 @@ from .grasp_measurement import measure
 
 
 def grasp_potentials(m, stage, geometry, weights):
-    # Decay around calibrated targets. These are potentials, so opening and
-    # closing repeatedly, or retreating and returning, does not earn a bonus.
-    distance = m.pregrasp_distance if stage == 1 else m.grasp_distance
-    tilt_quality = np.exp(-(m.tilt / 0.55) ** 2)
+    """Bounded state potentials. Only their change is rewarded, so cycles earn nothing.
+
+    Every term rises along one route: level above the cube, point down, descend with
+    open jaws, close, lift, then travel. Nothing here is sent to the policy.
+    """
+    tilt_quality = 0.5 * np.clip(1 - m.tilt / 1.6, 0, 1) + 0.5 * np.exp(-(m.tilt / 0.40) ** 2)
     yaw_quality = (1.0 + np.cos(4.0 * m.yaw_error)) / 2.0
-    orientation = tilt_quality * (0.50 + 0.50 * yaw_quality)
-    grasp_window = float(np.exp(-(m.grasp_distance / 0.022) ** 2)) * orientation
+    orientation = tilt_quality * (0.60 + 0.40 * yaw_quality)
+    above, low = geometry["pregrasp_height_m"], geometry["grasp_height_m"]
+    # How far the pose is ready for a vertical descent, independent of height.
+    centered = float(np.exp(-(m.lateral / 0.018) ** 2)) * float(np.exp(-(m.tilt / 0.60) ** 2)) * (0.5 + 0.5 * yaw_quality)
     if stage == 1:
-        readiness = np.exp(-((m.opening - geometry["open_target_rad"]) / 0.12) ** 2)
+        distance = m.pregrasp_distance
+        descent = 0.0
     else:
-        hold_quality = np.exp(-((m.opening - geometry["grasp_target_rad"]) / 0.055) ** 2)
-        open_quality = np.exp(-((m.opening - geometry["open_target_rad"]) / 0.12) ** 2)
-        readiness = (1.0 - grasp_window) * open_quality + grasp_window * hold_quality
+        # Being below the pregrasp height is only an error while off centre.
+        vertical = max(m.height - above, 0) + (1 - centered) * max(above - m.height, 0)
+        distance = float(np.hypot(m.lateral, vertical))
+        descent = float(np.clip((above - m.height) / (above - low), 0, 1)) * centered
+    near = float(np.exp(-distance / 0.060))
+    open_quality = np.exp(-((m.opening - geometry["open_target_rad"]) / 0.12) ** 2)
+    hold_quality = np.exp(-((m.opening - geometry["grasp_target_rad"]) / 0.12) ** 2)
+    readiness = (1.0 - descent ** 2) * open_quality + descent ** 2 * hold_quality
+    carrying = float(m.bilateral and m.airborne)
+    lift = float(np.clip(m.clearance / 0.045, 0, 1))
+    # Lowering over the goal keeps its lift credit while travelling elsewhere does not.
+    over_goal = float(np.exp(-(m.goal_distance / 0.025) ** 2)) if stage >= 4 else 0.0
     return {
         "tcp_progress": weights["tcp_progress"] * np.exp(-distance / 0.055),
-        "orientation": weights["orientation"] * orientation * np.exp(-distance / 0.060),
-        "jaw_readiness": weights["jaw_readiness"] * readiness * np.exp(-distance / 0.060),
-        "bilateral": weights["bilateral"] * float(m.bilateral and stage >= 2) * grasp_window,
-        "lift_height": weights["lift_height"] * np.clip(m.clearance / 0.045, 0, 1)
-        * float(m.bilateral and m.airborne and stage >= 3),
+        "orientation": weights["orientation"] * orientation * (0.4 + 0.6 * near),
+        "jaw_readiness": weights["jaw_readiness"] * readiness * near,
+        "descent": weights.get("descent", 0.0) * descent,
+        "bilateral": weights["bilateral"] * float(m.bilateral and stage >= 2) * centered,
+        "lift_height": weights["lift_height"] * max(lift, over_goal) * carrying * float(stage >= 3),
+        "goal_progress": weights.get("goal_progress", 0.0) * carrying * float(stage >= 4)
+        * float(np.clip(1 - m.goal_distance / 0.11, 0, 1)),
     }
 
 
@@ -35,12 +51,17 @@ class GraspCurriculumEnv(gym.Wrapper):
 
     def __init__(self, env, number, config):
         super().__init__(env)
-        self.number = number
-        self.stage = config["stages"][number - 1]
+        self.config = config
+        self.set_stage(number)
         self.geometry = config["geometry"]
         self.weights = config["reward"]
         self.fixed = np.asarray(config["fixed_spawn"], dtype=float)
         self.rng = np.random.default_rng()
+
+    def set_stage(self, number):
+        """Takes effect at the next reset."""
+        self.number = number
+        self.stage = self.config["stages"][number - 1]
 
     def reset(self, *, seed=None, options=None):
         if seed is not None:
@@ -56,6 +77,7 @@ class GraspCurriculumEnv(gym.Wrapper):
         self.dwell = dict.fromkeys(("alignment", "grasp", "lift"), 0)
         self.ik_streak = self.collision_streak = 0
         self.previous = measure(self.unwrapped, self.initial_xy, self.geometry)
+        self.potential = grasp_potentials(self.previous, self.number, self.geometry, self.weights)
         self.closest = self.previous.pregrasp_distance
         self.best_pose_error = self.pose_error(self.previous)
         return obs, info
@@ -109,9 +131,10 @@ class GraspCurriculumEnv(gym.Wrapper):
             elif info["physics_time_s"] >= self.stage["episode_s"] - 1e-9:
                 truncated, reason = True, "stage_time_limit"
 
-        before = grasp_potentials(self.previous, self.number, geo, weights)
-        after = grasp_potentials(m, self.number, geo, weights)
-        self.previous = m
+        before = self.potential
+        # A supported set-down completes these terms. Releasing must not repay them.
+        after = before if self.number >= 4 and info["placed"] else grasp_potentials(m, self.number, geo, weights)
+        self.previous, self.potential = m, after
         terms = {key: float(after[key] - value) for key, value in before.items()}
         terms.update({f"{key}_once": value for key, value in bonuses.items()})
         terms.update(

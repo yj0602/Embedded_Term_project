@@ -24,10 +24,12 @@ stages:
   - {name: official_distribution, episode_s: 30.0}
 reward:
   tcp_progress: 9.0
-  orientation: 6.0
-  jaw_readiness: 2.0
+  orientation: 8.0
+  jaw_readiness: 3.0
+  descent: 5.0
   bilateral: 4.0
   lift_height: 8.0
+  goal_progress: 12.0
   alignment_bonus: 8.0
   grasp_bonus: 14.0
   lift_bonus: 20.0
@@ -39,22 +41,27 @@ reward:
   collision_abort_s: 0.18
   ik_abort_s: 0.50
 training:
-  steps: 120000
+  steps: 240000
   seed: 12
-  eval_interval_steps: 4000
-  checkpoint_interval_steps: 2000
-  initial_random_steps: 256
+  workers: 6
+  eval_interval_steps: 12000
+  checkpoint_interval_steps: 12000
+  initial_random_steps: 1200
+  stage_warmup_steps: 6000
   train_freq: 4
-  gradient_steps: 1
+  gradient_steps: 8
   batch_size: 128
   hidden_units: [128, 128]
   learning_rate: 0.0003
-  gamma: 0.995
-  buffer_size: 60000
-  max_stale_evaluations: 5
+  discount_time_s: 3.0
+  buffer_size: 300000
+  # State-dependent noise held for 0.16 s moves the arm further than independent 10 ms noise.
+  use_sde: true
+  sde_sample_freq: 16
+  max_stale_evaluations: 8
 evaluation:
   first_seed: 22000
-  trials_per_mode: 3
+  trials_per_mode: 4
   pass_fraction: 0.75
   confirmations: 2
   max_collision_rate: 0.02

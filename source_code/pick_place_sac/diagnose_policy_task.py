@@ -57,6 +57,21 @@ def reference_commands(trial):
             env.close()
 
 
+def reference_action(env, pose, target):
+    """Express one scripted joint target as six normalized actions and its TCP position."""
+    ctl = env.controller
+    pose.qpos[ctl.qpos_index] = target
+    mujoco.mj_kinematics(env.model, pose)
+    xyz = env._world_to_base(pose.site_xpos[env.robot.eef_site])
+    prior = env.data.ctrl[ctl.actuators].copy()
+    return np.r_[
+        (xyz - env.robot.eef_position()) / ctl.xyz_scale,
+        (target[4] - prior[4]) / ctl.max_step[4],
+        (target[3] - prior[3]) / ctl.max_step[3],
+        np.interp(target[5], ctl.gripper_range, [-1.0, 1.0]),
+    ], xyz
+
+
 def replay(trial, folder, *, comparison_cadence=False, images=False, reward_mode=None,
            period_s=None, policy_config_path=None):
     targets, phases, reference = reference_commands(trial)
@@ -83,16 +98,7 @@ def replay(trial, folder, *, comparison_cadence=False, images=False, reward_mode
             if images and phase != last_phase and last_phase is not None:
                 save_views(env, folder, f"{trial.name}-{last_phase}")
             last_phase = phase
-            pose.qpos[ctl.qpos_index] = target
-            mujoco.mj_kinematics(env.model, pose)
-            xyz = env._world_to_base(pose.site_xpos[env.robot.eef_site])
-            prior = env.data.ctrl[ctl.actuators].copy()
-            action = np.r_[
-                (xyz - env.robot.eef_position()) / ctl.xyz_scale,
-                (target[4] - prior[4]) / ctl.max_step[4],
-                (target[3] - prior[3]) / ctl.max_step[3],
-                np.interp(target[5], ctl.gripper_range, [-1.0, 1.0]),
-            ]
+            action, xyz = reference_action(env, pose, target)
             _, reward, terminated, truncated, info = env.step(np.clip(action, -1, 1).astype(np.float32))
             max_hold_s = max(max_hold_s, info["held_s"])
             placement = info["placement"]

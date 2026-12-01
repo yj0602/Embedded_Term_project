@@ -8,12 +8,15 @@ import numpy as np
 @dataclass(frozen=True)
 class GraspMeasurement:
     pregrasp_distance: float
+    lateral: float
+    height: float  # TCP above the cube underside, so it is unchanged by lifting
     grasp_distance: float
     tilt: float
     yaw_error: float
     opening: float
     clearance: float
     cube_shift: float
+    goal_distance: float
     bilateral: bool
     airborne: bool
 
@@ -37,14 +40,18 @@ def measure(env, initial_xy, config, info=None):
     radial = np.arctan2(center[1], center[0])
     orientation = radial + (cube_yaw - radial + np.pi / 4) % (np.pi / 2) - np.pi / 4
     xy = center[:2] - config["grasp_offset_m"] * np.array([np.cos(orientation), np.sin(orientation)])
-    heights = env.surface_z_m + np.array([config["pregrasp_height_m"], config["grasp_height_m"]])
+    # Follow a carried cube. With a resting cube this is the work surface height.
+    floor_z = env.surface_z_m + max(0.0, bottom - env.surface_z_m)
+    heights = floor_z + np.array([config["pregrasp_height_m"], config["grasp_height_m"]])
     threshold = env.controller.config["success"]["bilateral_and_floor_force_n"]
     return GraspMeasurement(
         float(np.linalg.norm(tcp - [*xy, heights[0]])),
+        float(np.linalg.norm(tcp[:2] - xy)), float(tcp[2] - floor_z),
         float(np.linalg.norm(tcp - [*xy, heights[1]])),
         float(np.arccos(np.clip(-rotation[2, 0], -1, 1))), float(yaw_error),
         float(env.controller.joint_positions()[-1]), float(bottom - env.surface_z_m),
         float(np.linalg.norm(center[:2] - initial_xy)),
+        float(np.linalg.norm(center[:2] - env.target_center_xy_m)),
         bool(min(forces["fixed_n"], forces["moving_n"]) >= threshold),
         bool(forces["floor_n"] < threshold),
     )
