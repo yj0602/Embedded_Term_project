@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.tmp
+*.temp
+*.swp
+*~
+MUJOCO_LOG.TXT
+/source_code/outputs/
+checkpoints/
+tensorboard/
+*.ckpt
+*.pt
+*.pth
+*.tfevents.*

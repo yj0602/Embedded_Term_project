@@ -1,0 +1,101 @@
+task:
+  surface_z_m: -0.0048495945
+  workspace:
+    eef_x:
+    - 0.15
+    - 0.4
+    eef_y:
+    - -0.14
+    - 0.14
+    eef_z:
+    - 0.008
+    - 0.035
+    cube_x:
+    - 0.14
+    - 0.41
+    cube_y:
+    - -0.13
+    - 0.13
+  object:
+    half_size_m: 0.0125
+    push_height_m: 0.0125
+    initial_yaw_random: true
+    behind_distance_m: 0.03
+  spawn_regions:
+    object_cube:
+      x:
+      - 0.295
+      - 0.315
+      y:
+      - -0.075
+      - 0.075
+    target_cube:
+      x:
+      - 0.355
+      - 0.385
+      y:
+      - -0.075
+      - 0.075
+    minimum_center_distance_m: 0.06
+    max_reset_attempts: 200
+  scenario:
+    probabilities:
+      straight: 0.34
+      diagonal_left: 0.33
+      diagonal_right: 0.33
+    straight_max_abs_delta_y_m: 0.025
+  robot:
+    initial_qpos:
+    - -5.21229e-05
+    - -0.767110505
+    - 1.51528516
+    - 0.0
+    - 0.0
+    - 0.2
+    fixed_wrist_flex_rad: 0.0
+    fixed_wrist_roll_rad: 0.0
+    fixed_gripper_rad: 0.2
+  control:
+    action_scale_m:
+    - 0.008
+    - 0.008
+    - 0.005
+    frame_skip: 25
+    ik_iterations: 45
+    ik_damping: 0.015
+    max_joint_delta_rad: 0.22
+    max_initial_ik_error_m: 0.001
+    max_accepted_ik_error_m: 0.01
+  episode:
+    max_steps: 220
+    minimum_cube_z_above_surface_m: -0.002
+    maximum_cube_z_above_surface_m: 0.065
+training:
+  total_timesteps: 120000
+  seed: 12
+  device: cpu
+  learning_rate: 0.0003
+  buffer_size: 100000
+  learning_starts: 5000
+  batch_size: 256
+  gamma: 0.99
+  tau: 0.005
+  ent_coef: auto_0.1
+  train_freq: 1
+  gradient_steps: 1
+  network_architecture:
+  - 128
+  - 128
+  log_interval: 20
+  progress_interval: 5000
+  checkpoint_frequency: 10000
+  validation_interval: 30000
+  evaluation_episodes_per_scenario: 10
+  validation_seed: 50000
+evaluation:
+  seed: 12000
+  episodes_by_scenario:
+    straight: 34
+    diagonal_left: 33
+    diagonal_right: 33
+environment_version: random_xy_pixel38_reward_step_v1

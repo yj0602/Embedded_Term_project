@@ -1,0 +1,31 @@
+model_path: models/pick_place_scene.xml
+
+spawn:
+  x_m: [0.270, 0.330]
+  y_m: [-0.060, 0.060]
+  yaw_rad: [-3.141592653589793, 3.141592653589793]
+
+target:
+  center_xy_m: [0.390, 0.000]
+  side_length_m: 0.050
+
+cube:
+  side_length_m: 0.025
+
+episode:
+  max_physics_time_s: 30.0
+  success_hold_time_s: 2.0  # Reserved for the later success detector.
+
+robot:
+  # Same arm and wrist pose as the verified Push reset, for the idle checks only.
+  # Order: shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll.
+  ready_arm_qpos_rad: [-0.0000521229, -0.767110505, 1.51528516, 0.0, 0.0]
+  gripper:
+    ready_qpos_rad: 0.2  # Provisional empty-hand pose, not a calibrated opening.
+    open_qpos_rad: null  # Pending physical opening tests and team agreement.
+    close_qpos_rad: null
+
+control:
+  idle_frame_skip: 25  # 0.05 s per idle step with the original 0.002 s timestep.
+  eef_z_range_m: null  # Pending clearance and reach tests.
+  action_scale_m: null  # Pending movement and control interface agreement.
