@@ -1,0 +1,3 @@
+# Only for reusing an existing Week 7 YOLO checkpoint.  Do not replace the
+# course Jetson torch/torchvision build with PC wheels.
+ultralytics==8.3.253

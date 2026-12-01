@@ -1,0 +1,5 @@
+# Core HSV path.  It intentionally does not require PyTorch or a new YOLO run.
+# PC Python 3.12: matches the team's existing NumPy/OpenCV versions.
+# Jetson: keep the course NVIDIA GStreamer OpenCV.
+numpy==1.26.4
+opencv-python==4.11.0.86
