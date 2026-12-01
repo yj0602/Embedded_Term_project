@@ -1,6 +1,6 @@
 # A 담당 SAC 학습 실험
 
-초기 기준 커밋은 `f611985d236374a649d9341635c4ee9f674abbeb`이다. 학습을 실행한 소스는 `d8f90fffaac60f775bd08763d28865e307b6b103`에 고정했고, 작업 중 B의 인식 어댑터가 포함된 `main` `db2388e`를 실험 브랜치에 반영했다. 33D Observation과 6D Action의 순서·단위·정규화, B 인식 및 기존 Push 환경, MuJoCo 자산과 공식 `PlacementTracker`를 유지했다. 학습의 각 스텝은 SAC가 낸 팔·손목·그리퍼 Action을 실행한다. 스크립트와 MuJoCo 정답 자세는 물리 진단 또는 보상·성공 판정에 사용한다.
+초기 기준 커밋은 `f611985d236374a649d9341635c4ee9f674abbeb`이다. 학습 소스는 `d8f90fffaac60f775bd08763d28865e307b6b103`에 고정했다. 작업 중 B의 인식 어댑터와 C의 실물 기록·Dry-run이 들어간 최신 `main` `6d820be`를 실험 브랜치에 반영했다. 33D Observation과 6D Action의 순서·단위·정규화, B·C 코드와 기존 Push 환경, MuJoCo 자산 및 공식 `PlacementTracker`를 유지했다. 학습의 각 스텝은 SAC가 낸 팔·손목·그리퍼 Action을 실행한다. 스크립트와 MuJoCo 정답 자세는 물리 진단 또는 보상·성공 판정에 사용한다.
 
 ## 제어 주기
 
@@ -82,7 +82,7 @@ Basic은 기존 거리 보상을 사용한다. 실험용 Shaped는 기존 자세
 
 두 정책 모두 공중 파지가 없어서 공식 평가의 운반 접촉 상실률은 미정이다. 접촉 상실은 파지가 성립한 물리 진단에서 별도로 검증했다. Basic의 주된 관측 문제는 높은 IK 거부였고, Shaped의 주된 관측 문제는 높은 간섭과 양 턱 파지 미달이었다. 한 학습 seed의 결과에서 성공률 향상을 입증하지 못했다. **두 정책 모두 실물 구동용으로 전달할 수 없다.** 아카이브는 시뮬레이션과 Dry-run에서 사용할 수 있다. [보상 비교 JSON](source_code/experiments/rl_training_20261201/comparison.json) · [Basic 시드별 평가](source_code/experiments/rl_training_20261201/basic/official_episodes.csv) · [Shaped 시드별 평가](source_code/experiments/rl_training_20261201/shaped/official_episodes.csv) · [정책·설정·학습 로그](source_code/experiments/rl_training_20261201/README.md)
 
-최신 B 인식 어댑터 반영 후 자동 테스트 67개가 통과했다. 기존 Push 검사와 33D·6D 확인용 ZIP Dry-run도 통과했다. 학습 소스 커밋 이후 평가 로그의 NumPy 접촉 카운트를 JSON 기본 타입으로 변환했다. Action 및 모델 파라미터는 이 변경의 영향을 받지 않는다.
+최신 B·C 소스 반영 후 자동 테스트 72개가 통과했다. 기존 Push 검사와 33D·6D 확인용 ZIP Dry-run도 통과했다. 학습 소스 커밋 이후 평가 로그의 NumPy 접촉 카운트를 JSON 기본 타입으로 변환했다. Action 및 모델 파라미터는 이 변경의 영향을 받지 않는다. C의 기존 오프라인 재생기는 스텝당 고정 증분을 사용한다. 동봉한 새 두 ZIP의 실험 프로필은 A의 Dry-run으로 검증했다. [팀 프로필 호환 범위](INTERFACE.md)
 
 ## 실행
 
