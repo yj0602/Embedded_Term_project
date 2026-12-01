@@ -125,7 +125,7 @@ class GeometryTest(unittest.TestCase):
                                 cam_fovy=np.array([60.]))
         data = SimpleNamespace(cam_xmat=np.eye(3).reshape(1,9), site_xmat=np.eye(3).reshape(1,9),
                                cam_xpos=np.array([[0.,0.,.5]]), site_xpos=np.array([[0.,0.,0.]]))
-        env = SimpleNamespace(model=model, data=data, surface_z_m=0., cube_side_m=.025)
+        env = SimpleNamespace(model=model, data=data, surface_z_m=0., cube_side_length_m=.025)
         cam = camera_from_pickplace_env(env)
         point = np.array([[0.,0.,.025]])
         np.testing.assert_allclose(cam.world_at_z(cam.project(point),.025), point, atol=1e-9)

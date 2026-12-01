@@ -24,4 +24,4 @@ def camera_from_pickplace_env(env, camera_name='top_view', width=640, height=480
     camera_origin_base = base_R_world @ (world_camera - world_base)
     R = np.diag([1., -1., -1.]) @ world_R_camera.T @ world_R_base
     return Camera(K, np.zeros(5), R, -R @ camera_origin_base, width, height,
-                  surface_z_m=float(env.surface_z_m), cube_side_m=float(env.cube_side_m))
+                  surface_z_m=float(env.surface_z_m), cube_side_m=float(env.cube_side_length_m))
