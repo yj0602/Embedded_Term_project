@@ -62,7 +62,10 @@ class DiagnosticControl:
     def eef_rotation(self):
         return self.env._base_rotation().T @ self.data.site_xmat[self.eef_site].reshape(3, 3)
 
-    def solve_position_ik(self, target_xyz, wrist=None, *, arm_seed=None):
+    def solve_position_ik(
+        self, target_xyz, wrist=None, *, arm_seed=None, arm_limits=None,
+        iterations=80, damping=0.015, tolerance_m=1e-5,
+    ):
         """Solve three arm hinges using the Push damped position Jacobian."""
         scratch = self._ik_data
         scratch.qpos[:] = self.data.qpos
@@ -75,19 +78,20 @@ class DiagnosticControl:
             scratch.joint(name).qpos[0] = angle
         target = self.env._base_to_world(np.asarray(target_xyz, dtype=np.float64))
         jacobian = np.zeros((3, self.model.nv))
-        damping = 0.015 ** 2 * np.eye(3)
-        for _ in range(80):
+        limits = self._arm_limits if arm_limits is None else arm_limits
+        damping_matrix = damping ** 2 * np.eye(3)
+        for _ in range(iterations):
             mujoco.mj_kinematics(self.model, scratch)
             mujoco.mj_comPos(self.model, scratch)
             error = target - scratch.site_xpos[self.eef_site]
-            if np.linalg.norm(error) < 1e-5:
+            if np.linalg.norm(error) < tolerance_m:
                 break
             mujoco.mj_jacSite(self.model, scratch, jacobian, None, self.eef_site)
             reduced = jacobian[:, self._arm_dof]
-            delta = reduced.T @ np.linalg.solve(reduced @ reduced.T + damping, error)
+            delta = reduced.T @ np.linalg.solve(reduced @ reduced.T + damping_matrix, error)
             scratch.qpos[self._arm_qpos] = np.clip(
                 scratch.qpos[self._arm_qpos] + np.clip(delta, -0.12, 0.12),
-                self._arm_limits[:, 0], self._arm_limits[:, 1],
+                limits[:, 0], limits[:, 1],
             )
         mujoco.mj_kinematics(self.model, scratch)
         residual = float(np.linalg.norm(target - scratch.site_xpos[self.eef_site]))

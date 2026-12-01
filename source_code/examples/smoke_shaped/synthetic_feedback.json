@@ -1,0 +1,35 @@
+{
+  "episode_time_s": 0.1,
+  "joint_position_rad": [
+    -5.21229e-05,
+    -0.767110505,
+    1.51528516,
+    0.0,
+    0.0,
+    0.2
+  ],
+  "joint_velocity_rad_s": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "last_applied_target_rad": [
+    -5.21229e-05,
+    -0.767110505,
+    1.51528516,
+    0.0,
+    0.0,
+    0.2
+  ],
+  "cube_detection": {
+    "plane_xy_m": [
+      0.3,
+      0
+    ],
+    "yaw_rad": 0.0,
+    "captured_at_s": 0.05
+  }
+}
