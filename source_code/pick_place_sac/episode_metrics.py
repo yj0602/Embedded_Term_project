@@ -20,8 +20,8 @@ class EpisodeMetrics:
         self.episode_return += reward
         self.applied += info["commands_applied"]
         self.rejected += info["commands_rejected"]
-        self.losses += info["contact_loss_events"]
-        self.loaded_ticks += info["loaded_physics_ticks"]
+        self.losses += int(info["contact_loss_events"])
+        self.loaded_ticks += int(info["loaded_physics_ticks"])
         self.interference += bool(info["interference"])
         self.max_hold = max(self.max_hold, info["held_s"])
         self.terms.update(info["reward_terms"])
@@ -36,7 +36,7 @@ class EpisodeMetrics:
             "interference_steps": self.interference, "max_hold_s": self.max_hold,
             "contact_loss_events": self.losses, "loaded_physics_ticks": self.loaded_ticks,
             "joint_tracking_rmse_rad": np.sqrt(self.tracking_square_sum / self.steps),
-            **{k: info[k] for k in MILESTONES},
+            **{k: bool(info[k]) for k in MILESTONES},
             **{f"reward_{key}": value for key, value in sorted(self.terms.items())},
         }
 
@@ -68,13 +68,14 @@ class LoggedEpisodes(gym.Wrapper):
 
 def summarize_episodes(rows):
     total = len(rows)
-    loaded = sum(row["loaded_physics_ticks"] > 0 for row in rows)
-    losses = sum(row["contact_loss_events"] > 0 for row in rows)
+    loaded = sum(bool(row["loaded_physics_ticks"] > 0) for row in rows)
+    losses = sum(bool(row["contact_loss_events"] > 0) for row in rows)
+    successes = sum(bool(row["success"]) for row in rows)
     term_keys = sorted(key for key in rows[0] if key.startswith("reward_"))
     return {
-        "successes": sum(row["success"] for row in rows),
-        "success_rate": sum(row["success"] for row in rows) / total,
-        **{f"{k}_rate": sum(row[k] for row in rows) / total for k in MILESTONES},
+        "successes": successes,
+        "success_rate": successes / total,
+        **{f"{k}_rate": sum(bool(row[k]) for row in rows) / total for k in MILESTONES},
         "ik_rejection_rate": sum(row["ik_rejected_steps"] for row in rows) / max(1, sum(row["applied_commands"] for row in rows)),
         "contact_loss_episodes": losses, "loaded_episodes": loaded,
         "contact_loss_rate_among_loaded_episodes": losses / loaded if loaded else None,

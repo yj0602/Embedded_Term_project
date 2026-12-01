@@ -2,12 +2,14 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import unittest
 
 import numpy as np
 import yaml
 
 from pick_place_sac.pipeline import control_digest, load_config, make_environment
+from pick_place_sac.episode_metrics import EpisodeMetrics, MILESTONES, summarize_episodes
 from pick_place_sac.policy_env import PolicyPickPlaceEnv
 
 
@@ -72,3 +74,18 @@ class ExperimentTests(unittest.TestCase):
             path = Path(directory) / "settings.yaml"
             path.write_bytes(PROFILE.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
             self.assertEqual(control_digest(path), control_digest(PROFILE))
+
+    def test_episode_summary_serializes_contact_counts(self):
+        metrics = EpisodeMetrics()
+        info = {
+            "commands_applied": 1, "commands_rejected": 0, "contact_loss_events": np.int64(1),
+            "loaded_physics_ticks": np.int64(5), "interference": (), "held_s": 0,
+            "reward_terms": {"test": 0.5}, "command": {"targets_rad": np.zeros(6)},
+            "robot_qpos_rad": np.zeros(6), **dict.fromkeys(MILESTONES, np.bool_(True)),
+        }
+        metrics.update(0.5, info)
+        row = {"success": np.bool_(True), "physics_time_s": 1.0, **metrics.row(info)}
+        score = summarize_episodes([row])
+        self.assertEqual(score["contact_loss_rate_among_loaded_episodes"], 1.0)
+        self.assertEqual(score["successes"], 1)
+        self.assertEqual(json.loads(json.dumps(score))["released_rate"], 1.0)

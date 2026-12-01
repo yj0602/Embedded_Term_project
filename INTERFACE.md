@@ -4,6 +4,8 @@
 
 SAC 아카이브 식별자는 `pick-place-obs33-action6-v1`이다. 정책 로딩, 정규화된 Observation과 Action의 정확한 범위, 기록 센서 프레임 JSON 및 하드웨어 출력 없는 명령 미리보기는 [SAC_ROBOT_DRY_RUN.md](SAC_ROBOT_DRY_RUN.md)에 정리했다.
 
+A의 학습 실험도 같은 배열 계약을 사용한다. 동봉된 기존 Dry-run 아카이브와 기본 환경은 기존 제어 프로필을 사용한다. 새 실험 아카이브는 함께 저장된 `policy_control.yaml`과 `run.json`의 실제 유효 증분·주기·지연을 사용한다. 새 아카이브의 Dry-run 및 평가는 설정 해시를 대조한다. C의 실측 주기와 지연은 아직 입력되지 않았다. [실험용 설정과 검증](RL_TRAINING.md)
+
 아래 스키마, 값, 상태명은 팀 검토용 제안이다. 과제의 좌표 범위와 성공·시간 기준은 [PROJECT_DESIGN.md](PROJECT_DESIGN.md)의 공통 조건을 따른다. [7조 계획서](<docs/7조_텀프로젝트_계획서 (1).pdf>) p. 1에 있는 `/joint_states`, `/target_pose`, `/gripper_open` 이름을 출발점으로 삼는다. 메시지 타입, 반영 주기와 제어 파라미터는 합의 후 동결한다.
 
 ## 현재 정책 환경 계약
