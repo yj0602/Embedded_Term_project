@@ -6,6 +6,7 @@ import csv
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 import mujoco
 import numpy as np
@@ -56,10 +57,12 @@ def reference_commands(trial):
             env.close()
 
 
-def replay(trial, folder, *, comparison_cadence=False, images=False, reward_mode=None):
+def replay(trial, folder, *, comparison_cadence=False, images=False, reward_mode=None,
+           period_s=None, policy_config_path=None):
     targets, phases, reference = reference_commands(trial)
     env = PolicyPickPlaceEnv(
-        control_period_s=0.05 if comparison_cadence else None, reward_mode=reward_mode,
+        control_period_s=0.05 if comparison_cadence else period_s, reward_mode=reward_mode,
+        policy_config_path=policy_config_path,
         render_mode="rgb_array" if images else None,
     )
     ctl = env.controller
@@ -68,6 +71,7 @@ def replay(trial, folder, *, comparison_cadence=False, images=False, reward_mode
     trace = []
     max_hold_s = 0.0
     last_phase = None
+    started = perf_counter()
     try:
         env.reset(options={"diagnostic_spawn": trial.spawn})
         last_tcp = env.robot.eef_position()
@@ -85,8 +89,8 @@ def replay(trial, folder, *, comparison_cadence=False, images=False, reward_mode
             prior = env.data.ctrl[ctl.actuators].copy()
             action = np.r_[
                 (xyz - env.robot.eef_position()) / ctl.xyz_scale,
-                (target[4] - prior[4]) / ctl.config["roll_step_rad"],
-                (target[3] - prior[3]) / ctl.config["flex_step_rad"],
+                (target[4] - prior[4]) / ctl.max_step[4],
+                (target[3] - prior[3]) / ctl.max_step[3],
                 np.interp(target[5], ctl.gripper_range, [-1.0, 1.0]),
             ]
             _, reward, terminated, truncated, info = env.step(np.clip(action, -1, 1).astype(np.float32))
@@ -98,13 +102,17 @@ def replay(trial, folder, *, comparison_cadence=False, images=False, reward_mode
                 "tcp_reference_error_m": np.linalg.norm(info["tcp_xyz_m"] - xyz),
                 "tcp_sample_speed_m_s": np.linalg.norm(info["tcp_xyz_m"] - last_tcp) / (env.data.time - start_time),
                 "joint_target_error_rad": np.linalg.norm(info["command"]["targets_rad"] - target),
+                "joint_tracking_error_rad": np.sqrt(np.mean((info["command"]["targets_rad"] - info["robot_qpos_rad"]) ** 2)),
+                "contact_loss_events": info["contact_loss_events"],
+                "loaded_physics_ticks": info["loaded_physics_ticks"],
                 "action_clipped": bool(np.any(np.abs(action) > 1)),
                 "gripper_cmd_rad": info["command"]["targets_rad"][-1],
                 "gripper_actual_rad": info["robot_qpos_rad"][-1],
                 "wrist_flex_rad": info["robot_qpos_rad"][3], "wrist_roll_rad": info["robot_qpos_rad"][4],
                 "fixed_force_n": placement["fixed_n"], "moving_force_n": placement["moving_n"],
                 "floor_force_n": placement["floor_n"], "cube_clearance_m": placement["cube_lowest_m"] - env.surface_z_m,
-                "robot_cube_contact": placement["robot_contact"], "interference": "|".join(info["interference"]),
+                "robot_cube_contact": placement["robot_contact"],
+                "interference": "|".join("/".join(pair) for pair in info["interference"]),
                 **{key: info[key] for key in ("grasped", "lifted", "carried", "placed", "held_s", "is_success", "end_reason")},
                 "inside": placement["inside"],
             }
@@ -120,6 +128,7 @@ def replay(trial, folder, *, comparison_cadence=False, images=False, reward_mode
         if images:
             save_views(env, folder, f"{trial.name}-final")
         write_csv(folder / f"{trial.name}-actions.csv", trace)
+        wall = perf_counter() - started
         return {
             "trial": trial.name, "reference_success": reference["success"], "control_period_s": dt * env._control_ticks,
             "time_s": env.data.time, "success": info["is_success"], "reason": info["end_reason"], "max_hold_s": max_hold_s,
@@ -130,6 +139,14 @@ def replay(trial, folder, *, comparison_cadence=False, images=False, reward_mode
             "ik_rejected_steps": sum(not row["ik_accepted"] for row in trace),
             "max_tcp_reference_error_m": max(row["tcp_reference_error_m"] for row in trace),
             "interference_steps": sum(bool(row["interference"]) for row in trace),
+            "steps": len(trace), "wall_seconds": wall, "physics_timestep_s": dt,
+            "environment_steps_per_wall_s": len(trace) / wall,
+            "simulated_s_per_wall_s": env.data.time / wall,
+            "ik_success_rate": np.mean([row["ik_accepted"] for row in trace]),
+            "joint_tracking_rmse_rad": np.sqrt(np.mean([row["joint_tracking_error_rad"] ** 2 for row in trace])),
+            "contact_loss_events": sum(row["contact_loss_events"] for row in trace),
+            "loaded_physics_ticks": sum(row["loaded_physics_ticks"] for row in trace),
+            "max_sample_tcp_speed_m_s": max(row["tcp_sample_speed_m_s"] for row in trace),
         }
     finally:
         env.close()

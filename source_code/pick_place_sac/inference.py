@@ -34,6 +34,11 @@ class SACInference:
             ):
                 raise ValueError(f"Policy must use a float32 Box([-1, 1], shape=({size},))")
 
+    def verify_control_profile(self, digest):
+        expected = getattr(self.model, "pick_place_control_sha256", None)
+        if expected is not None and expected != digest:
+            raise ValueError("The policy was trained with a different control configuration")
+
     def predict(self, observation):
         obs = normalized_vector(observation, OBSERVATION_SIZE, "Observation")
         action, _ = self.model.predict(obs, deterministic=True)

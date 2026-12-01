@@ -1,12 +1,13 @@
 """Continuous-action Pick-and-place environment with separate sensing and scoring."""
 
+from collections import deque
 from dataclasses import asdict
 
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 
-from .action_control import ActionController
+from .action_control import ActionController, Command
 from .diagnostics import DiagnosticControl
 from .env import PickPlaceEnv
 from .observation import PolicyObservation, TopMaskDetector
@@ -49,6 +50,14 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
         if not np.isclose(period, self._control_ticks * dt, rtol=0, atol=1e-9):
             raise ValueError("Policy control period must use whole physics steps")
         self.control_period_s = self._control_ticks * dt
+        self.controller.scale_for_period(self.control_period_s)
+        self.command_latency_s = cfg.get("timing", {}).get("command_latency_s", 0.0)
+        if not np.isfinite(self.command_latency_s) or not 0 <= self.command_latency_s < self.max_physics_time_s:
+            raise ValueError("Command latency must be finite, nonnegative and below the episode deadline")
+        self._latency_ticks = round(self.command_latency_s / dt)
+        if not np.isclose(self.command_latency_s, self._latency_ticks * dt, rtol=0, atol=1e-9):
+            raise ValueError("Command latency must use whole physics ticks")
+        self._pending = deque()
         self.metadata = {**self.metadata, "render_fps": max(1, round(1 / period))}
         self.tracker = None
         self._failure = ""
@@ -76,34 +85,54 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
         cube_yaw = np.arctan2(rotation[1, 0], rotation[0, 0])
         jaw_yaw = np.arctan2(tcp_rotation[1, 2], tcp_rotation[0, 2])
         alignment = 1 + tcp_rotation[2, 0] + 0.5 * (1 - np.cos(4 * (jaw_yaw - cube_yaw)))
+        reward_config = self.controller.config["reward"]
+        grasp_error = 0.0
+        if self.reward_function.mode == "shaped" and reward_config.get("grasp_pose_weight"):
+            radial = np.arctan2(center[1], center[0])
+            yaw = radial + (cube_yaw - radial + np.pi / 4) % (np.pi / 2) - np.pi / 4
+            grasp_xy = center[:2] - reward_config["grasp_offset_m"] * np.array([np.cos(yaw), np.sin(yaw)])
+            grasp_z = self.surface_z_m + reward_config["grasp_height_above_surface_m"]
+            grasp_error = float(np.linalg.norm(tcp - [*grasp_xy, grasp_z]))
         excess = np.maximum(0, np.abs(corners[:, :2] - self.target_center_xy_m) - self.target_side_length_m / 2)
         threshold = self.controller.config["success"]["bilateral_and_floor_force_n"]
         return RewardState(
             float(np.linalg.norm(tcp - center)), float(np.linalg.norm(center[:2] - self.target_center_xy_m)),
             float(alignment), lowest - self.surface_z_m, float(np.max(excess)),
             tracker.longest_hold_s, tracker.grasped, tracker.lifted, tracker.carried, tracker.placed,
-            min(contacts["fixed_n"], contacts["moving_n"]) >= threshold,
+            min(contacts["fixed_n"], contacts["moving_n"]) >= threshold, grasp_error, self._released,
         )
 
     def reset(self, *, seed=None, options=None):
-        _, info = super().reset(seed=seed, options=options)
+        initial, info = super().reset(seed=seed, options=options)
         self.tracker = PlacementTracker(
             self.target_center_xy_m, self.target_side_length_m, self.success_hold_time_s,
             self.max_physics_time_s, initial_clean=not info["cube_other_contacts"],
         )
         self._failure = ""
+        self._pending.clear()
+        self._loaded_grip = False
+        self._released = False
         self.observation.reset()
         reset_detector = getattr(self.detector, "reset", None)
         if reset_detector is not None:
             reset_detector()
-        info.update(is_success=False, is_failure=False, reward_mode=self.reward_function.mode)
+        info.update(is_success=False, is_failure=False, reward_mode=self.reward_function.mode,
+                    initial_spawn=initial[[0, 1, 3]].tolist())
         return self._observe(), info
 
     def step(self, action):
         tracker = self.tracker
         if tracker is None or tracker.terminated or tracker.truncated or self._failure:
             raise gym.error.ResetNeeded("Call reset before stepping a new episode")
-        command = self.controller.apply(action)
+        if self._latency_ticks:
+            self._pending.append((self._physics_ticks + self._latency_ticks, self.controller.validate(action).copy()))
+            command = Command(self.data.ctrl[self.controller.actuators].copy(), self.robot.eef_position(),
+                              None, 0.0, True, 0.0, "latency_hold")
+            commands_applied = 0
+        else:
+            command = self.controller.apply(action)
+            commands_applied = 1
+        commands_rejected = int(not command.accepted)
         start_time = float(self.data.time)
         before = self._reward_state(self._physical_snapshot(), self.robot.contacts())
         success_config = self.controller.config["success"]
@@ -115,7 +144,12 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
         prev_q = self.controller.joint_positions()
         max_substep_joint_delta = 0.0
         min_margin = float("inf")
+        losses = loaded_ticks = 0
         for _ in range(self._control_ticks):
+            if self._pending and self._pending[0][0] <= self._physics_ticks:
+                command = self.controller.apply(self._pending.popleft()[1])
+                commands_applied += 1
+                commands_rejected += not command.accepted
             deadline = self._advance_ticks(1)
             contacts = self.robot.contacts()
             interference.update(contacts["interference"])
@@ -127,14 +161,21 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
             prev_q = q
             snapshot = self._physical_snapshot()
             center, lowest, rotation, corners = snapshot
+            clearance = lowest - self.surface_z_m
+            bilateral = min(contacts["fixed_n"], contacts["moving_n"]) >= threshold
+            floor_supported = contacts["floor_n"] >= threshold
+            open_reached = q[-1] >= success_config["release_actual_rad"]
+            loaded = not floor_supported and clearance >= 0.010
+            loaded_ticks += loaded and (bilateral or self._loaded_grip)
+            losses += self._loaded_grip and not bilateral and loaded
+            self._loaded_grip = loaded and bilateral
             tracker.update(
-                float(self.data.time), center[:2], corners[:, :2], lowest - self.surface_z_m,
-                bilateral=min(contacts["fixed_n"], contacts["moving_n"]) >= threshold,
-                floor_supported=contacts["floor_n"] >= threshold,
-                robot_contact=contacts["robot_cube_contact"],
-                open_reached=q[-1] >= success_config["release_actual_rad"],
+                float(self.data.time), center[:2], corners[:, :2], clearance,
+                bilateral=bilateral, floor_supported=floor_supported,
+                robot_contact=contacts["robot_cube_contact"], open_reached=open_reached,
                 upright=rotation[2, 2] >= upright_cos,
             )
+            self._released |= tracker.placed and floor_supported and open_reached and not contacts["robot_cube_contact"]
             if not tracker.terminated and not tracker.truncated and not deadline:
                 half = self.cube_side_length_m / 2
                 if center[2] < self.surface_z_m - self._drop_margin_m:
@@ -156,6 +197,8 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
         tcp_rotation = self.robot.eef_rotation()
         info.update(
             command=asdict(command),
+            commands_applied=commands_applied, commands_rejected=commands_rejected,
+            contact_loss_events=losses, loaded_physics_ticks=loaded_ticks, released=self._released,
             robot_qpos_rad=q,
             tcp_xyz_m=tcp,
             max_substep_joint_delta_rad=max_substep_joint_delta,

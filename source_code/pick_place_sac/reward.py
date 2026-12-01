@@ -18,6 +18,8 @@ class RewardState:
     carried: bool
     placed: bool
     bilateral: bool
+    grasp_pose_error_m: float = 0.0
+    released: bool = False
 
 
 class PickPlaceReward:
@@ -52,5 +54,12 @@ class PickPlaceReward:
             terms["lift_progress"] = cfg["lift_height_weight"] * delta_height if before.bilateral and after.bilateral and not before.carried else 0.0
             terms["footprint"] = cfg["footprint_weight"] * (before.footprint_excess_m - after.footprint_excess_m) if before.carried else 0.0
             terms["hold_progress"] = cfg["hold_weight"] * (after.held_s - before.held_s)
+            if cfg.get("grasp_pose_weight"):
+                terms["grasp_pose"] = (
+                    cfg["grasp_pose_weight"] * (before.grasp_pose_error_m - after.grasp_pose_error_m)
+                    if not before.grasped else 0.0
+                )
+            if cfg.get("release_bonus"):
+                terms["release"] = cfg["release_bonus"] * (after.released and not before.released)
         components = {key: float(value) for key, value in terms.items()}
         return float(sum(components.values())), components
