@@ -82,10 +82,10 @@ class SpawnCurriculum(FixedSpawn):
         return result
 
 
-def make_environment(*, spawn_mode, fixed_spawn, reward_mode, policy_config_path, stages=None):
+def make_environment(*, spawn_mode, fixed_spawn, reward_mode, policy_config_path, stages=None, render_mode=None):
     if spawn_mode not in SPAWN_MODES:
         raise ValueError(f"Unknown spawn mode: {spawn_mode}")
-    env = PolicyPickPlaceEnv(reward_mode=reward_mode, policy_config_path=policy_config_path)
+    env = PolicyPickPlaceEnv(reward_mode=reward_mode, policy_config_path=policy_config_path, render_mode=render_mode)
     if spawn_mode == "curriculum":
         return SpawnCurriculum(env, fixed_spawn, stages or [])
     return FixedSpawn(env, fixed_spawn) if spawn_mode == "fixed" else env

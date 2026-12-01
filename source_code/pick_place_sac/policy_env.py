@@ -144,6 +144,8 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
         prev_q = self.controller.joint_positions()
         max_substep_joint_delta = 0.0
         min_margin = float("inf")
+        minimum_clearance = float("inf")
+        ticks = bilateral_ticks = unsupported_ticks = 0
         losses = loaded_ticks = 0
         for _ in range(self._control_ticks):
             if self._pending and self._pending[0][0] <= self._physics_ticks:
@@ -164,6 +166,10 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
             clearance = lowest - self.surface_z_m
             bilateral = min(contacts["fixed_n"], contacts["moving_n"]) >= threshold
             floor_supported = contacts["floor_n"] >= threshold
+            ticks += 1
+            bilateral_ticks += bool(bilateral)
+            unsupported_ticks += not floor_supported
+            minimum_clearance = min(minimum_clearance, clearance)
             open_reached = q[-1] >= success_config["release_actual_rad"]
             loaded = not floor_supported and clearance >= 0.010
             loaded_ticks += loaded and (bilateral or self._loaded_grip)
@@ -199,6 +205,8 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
             command=asdict(command),
             commands_applied=commands_applied, commands_rejected=commands_rejected,
             contact_loss_events=losses, loaded_physics_ticks=loaded_ticks, released=self._released,
+            decision_physics_ticks=ticks, bilateral_physics_ticks=bilateral_ticks,
+            unsupported_physics_ticks=unsupported_ticks, minimum_clearance_m=minimum_clearance,
             robot_qpos_rad=q,
             tcp_xyz_m=tcp,
             max_substep_joint_delta_rad=max_substep_joint_delta,

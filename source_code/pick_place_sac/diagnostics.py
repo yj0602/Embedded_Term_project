@@ -89,10 +89,15 @@ class DiagnosticControl:
             mujoco.mj_jacSite(self.model, scratch, jacobian, None, self.eef_site)
             reduced = jacobian[:, self._arm_dof]
             delta = reduced.T @ np.linalg.solve(reduced @ reduced.T + damping_matrix, error)
-            scratch.qpos[self._arm_qpos] = np.clip(
-                scratch.qpos[self._arm_qpos] + np.clip(delta, -0.12, 0.12),
+            current = scratch.qpos[self._arm_qpos]
+            candidate = np.clip(
+                current + np.clip(delta, -0.12, 0.12),
                 limits[:, 0], limits[:, 1],
             )
+            # A clipped fixed point produces the same residual on subsequent iterations.
+            if np.array_equal(candidate, current):
+                break
+            scratch.qpos[self._arm_qpos] = candidate
         mujoco.mj_kinematics(self.model, scratch)
         residual = float(np.linalg.norm(target - scratch.site_xpos[self.eef_site]))
         rotation = self.env._base_rotation().T @ scratch.site_xmat[self.eef_site].reshape(3, 3)
