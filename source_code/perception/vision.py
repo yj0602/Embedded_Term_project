@@ -1,4 +1,4 @@
-"""Member B: YOLO ROI -> contour -> height-aware base_link position and square yaw."""
+"""Member B cube perception: optional YOLO ROI or HSV contour -> base_link pose."""
 from dataclasses import dataclass
 from pathlib import Path
 import argparse,json,math
@@ -13,6 +13,8 @@ def validate_settings(settings):
         raise ValueError('class_name required')
     if not 0 <= float(settings['confidence']) <= 1:
         raise ValueError('invalid confidence')
+    if settings.get('backend', 'auto') not in ('auto', 'yolo', 'hsv'):
+        raise ValueError('backend must be auto, yolo or hsv')
     area = settings.get('min_area_px', 35)
     if not np.isfinite(area) or area <= 0:
         raise ValueError('invalid contour area')
@@ -79,13 +81,31 @@ class Detection:
     bbox: np.ndarray
 
 class Detector:
-    def __init__(self,model_path,calibration,settings,device='cpu'):
+    """Detector with a dependency-free HSV route and an optional course YOLO route.
+
+    ``auto`` deliberately selects YOLO only when a checkpoint was supplied.  It
+    does not silently switch algorithms after a YOLO miss: that would conceal a
+    model failure in an accuracy evaluation.
+    """
+    def __init__(self, model_path, calibration, settings, device='cpu', backend=None):
         validate_settings(settings)
+        selected = backend or settings.get('backend', 'auto')
+        if selected not in ('auto', 'yolo', 'hsv'):
+            raise ValueError('backend must be auto, yolo or hsv')
+        if selected == 'auto':
+            selected = 'yolo' if model_path else 'hsv'
+        self.backend = selected
+        self.camera=calibration; self.settings=settings;self.device=device; self.model=None
+        if self.backend == 'hsv':
+            return
+        if not model_path:
+            raise ValueError('a model path is required when backend=yolo')
+        if not Path(model_path).is_file():
+            raise FileNotFoundError(model_path)
         import os
         os.environ['YOLO_AUTOINSTALL'] = 'false'
         from ultralytics import YOLO
-        if not Path(model_path).is_file(): raise FileNotFoundError(model_path)
-        self.model=YOLO(str(model_path));self.camera=calibration; self.settings=settings;self.device=device
+        self.model=YOLO(str(model_path))
         names=self.model.names
         items=names.items() if isinstance(names,dict) else enumerate(names)
         ids=[int(i) for i,name in items if name == settings['class_name']]
@@ -101,6 +121,10 @@ class Detector:
         if frame is None or frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError('expected uint8 BGR image')
         if frame.shape[:2]!=(self.camera.height,self.camera.width): raise ValueError('image dimensions differ from calibration')
+        if self.backend == 'hsv':
+            return contour_pose(frame, [0, 0, self.camera.width, self.camera.height],
+                                self.camera, self.settings,
+                                hsv_confidence(frame, self.settings))
         pred=self.model.predict(frame,imgsz=640,conf=self.settings['confidence'],classes=[self.class_id],device=self.device,verbose=False)[0]
         if pred.boxes is None or not len(pred.boxes):return None
         boxes=pred.boxes.xyxy.detach().cpu().numpy(); conf=pred.boxes.conf.detach().cpu().numpy()
@@ -108,6 +132,24 @@ class Detector:
             d=contour_pose(frame,boxes[i],self.camera,self.settings,float(conf[i]))
             if d is not None:return d
         return None
+
+def hsv_confidence(frame, settings):
+    """Bounded contour-quality score; it is not a YOLO probability."""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = np.zeros(hsv.shape[:2], np.uint8)
+    for lo, hi in settings['hsv_ranges']:
+        mask |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return 0.0
+    contour = max(contours, key=cv2.contourArea)
+    rect = cv2.minAreaRect(contour)
+    a, b = rect[1]
+    if min(a, b) <= 0:
+        return 0.0
+    shape = min(a, b) / max(a, b)
+    fill = min(1.0, cv2.contourArea(contour) / (a * b))
+    return float(np.clip(shape * fill, 0.0, 1.0))
 
 def contour_pose(frame,bbox,camera,settings,confidence=1.):
     """Convert contour points to metric plane BEFORE fitting orientation (perspective safe)."""
@@ -149,8 +191,8 @@ def overlay(frame,d,camera):
     return out
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--model',required=True);p.add_argument('--calibration',required=True);p.add_argument('--settings',default=str(DEFAULT_SETTINGS));p.add_argument('--image',required=True);p.add_argument('--output',default='detection.png');p.add_argument('--device',default='cpu');a=p.parse_args()
-    cam=Camera.load(a.calibration);d=Detector(a.model,cam,json.loads(Path(a.settings).read_text(encoding='utf-8')),a.device);img=cv2.imread(a.image)
+    p=argparse.ArgumentParser();p.add_argument('--model');p.add_argument('--backend',choices=('auto','yolo','hsv'));p.add_argument('--calibration',required=True);p.add_argument('--settings',default=str(DEFAULT_SETTINGS));p.add_argument('--image',required=True);p.add_argument('--output',default='detection.png');p.add_argument('--device',default='cpu');a=p.parse_args()
+    cam=Camera.load(a.calibration);d=Detector(a.model,cam,json.loads(Path(a.settings).read_text(encoding='utf-8')),a.device,a.backend);img=cv2.imread(a.image)
     if img is None:raise FileNotFoundError(a.image)
     det=d.detect(img);print('NO VALID CUBE' if det is None else dict(xyz=det.xyz.tolist(),yaw_rad=det.yaw,confidence=det.confidence))
     if not cv2.imwrite(a.output,overlay(img,det,cam)): raise OSError('failed to write output')

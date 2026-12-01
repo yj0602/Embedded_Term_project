@@ -2,7 +2,8 @@ import math, unittest
 import numpy as np
 import cv2
 from perception.vision_geometry import HALF, wrap_square
-from perception.vision import Camera, contour_pose
+from perception.vision import Camera, Detector, contour_pose
+from perception.sim_adapter import RenderedFrameAdapter
 from perception.vision_evaluate import pose_errors
 
 SURFACE = 0.0  # Synthetic test plane, not a hardware measurement.
@@ -35,5 +36,23 @@ class VisionTest(unittest.TestCase):
         settings={'hsv_ranges':[[[35,65,40],[90,255,255]]],'min_area_px':35}
         d=contour_pose(img,box,self.cam,settings);self.assertIsNotNone(d);self.assertLess(np.linalg.norm(d.xyz[:2]-center),.002);self.assertLess(abs(wrap_square(d.yaw-yaw)),.10)
         self.assertIsNone(contour_pose(np.zeros_like(img),box,self.cam,settings))
+    def test_hsv_backend_needs_no_yolo_checkpoint(self):
+        center=np.array([.313,-.024]); corners=corners_xy(center,.1)[[0,1,3,2]]
+        uv=self.cam.project(np.c_[corners,np.full(4,.025)]).round().astype(np.int32)
+        img=np.zeros((480,640,3),np.uint8);cv2.fillConvexPoly(img,uv,(0,220,0))
+        detector=Detector(None,self.cam,{'backend':'auto','class_name':'cube1','confidence':.45,'hsv_ranges':[[[35,65,40],[90,255,255]]]},'cpu')
+        self.assertEqual(detector.backend,'hsv')
+        self.assertIsNotNone(detector.detect(img))
+    def test_rendered_adapter_uses_frame_not_simulator_state(self):
+        class FakeDetector:
+            def __init__(self): self.frame=None
+            def detect(self, frame): self.frame=frame; return None
+        detector=FakeDetector(); adapter=RenderedFrameAdapter(detector)
+        # MuJoCo supplies RGB; red proves the adapter actually converts to BGR.
+        rgb=np.zeros((480,640,3),np.uint8);rgb[0,0]=(255,0,0)
+        record,bgr=adapter.observe(lambda camera: rgb, 2.0)
+        self.assertEqual(record['frame_id'],'base_link');self.assertFalse(record['valid'])
+        np.testing.assert_array_equal(bgr[0,0],[0,0,255])
+        self.assertIs(detector.frame,bgr)
 
 if __name__=='__main__':unittest.main()

@@ -1,4 +1,5 @@
 {
+  "backend": "auto",
   "class_name": "cube1",
   "confidence": 0.45,
   "hsv_ranges": [[[35,65,40],[90,255,255]]],

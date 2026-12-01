@@ -14,6 +14,7 @@ import numpy as np
 from perception import calibrate, vision_evaluate
 from perception.messages import Freshness, make_record
 from perception.vision import Camera, contour_pose, validate_settings, check_model_contract
+from perception.sim_camera import camera_from_pickplace_env
 
 
 def camera(surface=.013):
@@ -117,6 +118,18 @@ class GeometryTest(unittest.TestCase):
         with self.assertRaises(ValueError):check_model_contract(contract,{0:'person'},camera())
         with self.assertRaises(ValueError):check_model_contract(dict(contract,image_size=[1920,1080]),{0:'cube1'},camera())
 
+    def test_mujoco_camera_conversion_uses_baseframe_not_cube_state(self):
+        class Lookup:
+            def __init__(self, ident): self.id = ident
+        model = SimpleNamespace(camera=lambda name: Lookup(0), site=lambda name: Lookup(0),
+                                cam_fovy=np.array([60.]))
+        data = SimpleNamespace(cam_xmat=np.eye(3).reshape(1,9), site_xmat=np.eye(3).reshape(1,9),
+                               cam_xpos=np.array([[0.,0.,.5]]), site_xpos=np.array([[0.,0.,0.]]))
+        env = SimpleNamespace(model=model, data=data, surface_z_m=0., cube_side_m=.025)
+        cam = camera_from_pickplace_env(env)
+        point = np.array([[0.,0.,.025]])
+        np.testing.assert_allclose(cam.world_at_z(cam.project(point),.025), point, atol=1e-9)
+
 
 class CalibrationTest(unittest.TestCase):
     def test_insufficient_intrinsic_images_rejected(self):
@@ -164,6 +177,7 @@ class EvaluationTest(unittest.TestCase):
                     '--settings',str(root/'settings.json'),'--truth',str(root/'truth.csv'),'--out',str(root/'out')]
             with patch('sys.argv',args),patch.object(vision_evaluate,'Detector') as cls,patch.object(vision_evaluate,'overlay',side_effect=lambda f,d,c:f),contextlib.redirect_stdout(io.StringIO()):
                 cls.return_value.detect.side_effect=[det,det]
+                cls.return_value.backend = 'yolo'
                 vision_evaluate.main()
             result = json.loads((root/'out/summary.json').read_text())
             self.assertEqual(result['trials'],3)

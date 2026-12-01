@@ -19,7 +19,8 @@ def pose_errors(xy, yaw, truth_xy, truth_yaw_deg):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--model', required=True)
+    p.add_argument('--model', help='existing Week 7 checkpoint; omit for HSV fallback')
+    p.add_argument('--backend', choices=('auto', 'yolo', 'hsv'))
     p.add_argument('--calibration', required=True)
     p.add_argument('--settings', default=str(DEFAULT_SETTINGS))
     p.add_argument('--truth', required=True, help='CSV: image,x_m,y_m,yaw_deg; paths relative to CSV')
@@ -41,7 +42,7 @@ def main():
             p.error('invalid ground truth row')
         validated.append((image, gt, present == '1'))
     cam = Camera.load(a.calibration)
-    detector = Detector(a.model, cam, json.loads(Path(a.settings).read_text(encoding='utf-8')), a.device)
+    detector = Detector(a.model, cam, json.loads(Path(a.settings).read_text(encoding='utf-8')), a.device, a.backend)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
     records = []
@@ -90,7 +91,11 @@ def main():
         values = [r[key] for r in valid]
         summary[key] = dict(mean=float(np.mean(values)), max=float(np.max(values)),
                             rmse=float(np.sqrt(np.mean(np.square(values))))) if values else None
-    summary['sha256'] = {key: hashlib.sha256(Path(value).read_bytes()).hexdigest() for key,value in [('model',a.model),('calibration',a.calibration),('settings',a.settings),('truth',a.truth)]}
+    summary['detector_backend'] = detector.backend
+    sources = [('calibration',a.calibration),('settings',a.settings),('truth',a.truth)]
+    if a.model:
+        sources.insert(0, ('model', a.model))
+    summary['sha256'] = {key: hashlib.sha256(Path(value).read_bytes()).hexdigest() for key,value in sources}
     (out / 'summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
     print(json.dumps(summary, indent=2))
 
