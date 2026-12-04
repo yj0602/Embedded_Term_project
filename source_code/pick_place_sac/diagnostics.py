@@ -89,10 +89,15 @@ class DiagnosticControl:
             mujoco.mj_jacSite(self.model, scratch, jacobian, None, self.eef_site)
             reduced = jacobian[:, self._arm_dof]
             delta = reduced.T @ np.linalg.solve(reduced @ reduced.T + damping_matrix, error)
-            scratch.qpos[self._arm_qpos] = np.clip(
-                scratch.qpos[self._arm_qpos] + np.clip(delta, -0.12, 0.12),
+            current = scratch.qpos[self._arm_qpos]
+            candidate = np.clip(
+                current + np.clip(delta, -0.12, 0.12),
                 limits[:, 0], limits[:, 1],
             )
+            # A clipped fixed point produces the same residual on subsequent iterations.
+            if np.array_equal(candidate, current):
+                break
+            scratch.qpos[self._arm_qpos] = candidate
         mujoco.mj_kinematics(self.model, scratch)
         residual = float(np.linalg.norm(target - scratch.site_xpos[self.eef_site]))
         rotation = self.env._base_rotation().T @ scratch.site_xmat[self.eef_site].reshape(3, 3)
@@ -126,6 +131,11 @@ class DiagnosticControl:
         bottom = position[2] - np.abs(rotation[2]) @ self.model.geom_size[cube]
         return position, float(bottom)
 
+    def _geom_label(self, geom):
+        """Robot collision meshes are unnamed, so report the body that owns them."""
+        name = self.model.geom(geom).name
+        return name or f"body:{self.model.body(self.model.geom_bodyid[geom]).name}"
+
     def contacts(self):
         """Return active contact forces and collision geom pairs at this sample."""
         cube, floor = self.env._cube, self.env._floor
@@ -152,7 +162,7 @@ class DiagnosticControl:
                     result[f"{side}_geoms"].add(self.model.geom(other).name)
                     continue
             if cube in pair or any(self.model.geom_bodyid[g] in self.robot_bodies for g in pair):
-                result["interference"].add(tuple(sorted(self.model.geom(g).name for g in pair)))
+                result["interference"].add(tuple(sorted(self._geom_label(g) for g in pair)))
         return result
 
 

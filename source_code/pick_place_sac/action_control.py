@@ -73,6 +73,21 @@ class ActionController:
     def joint_positions(self):
         return self.robot.data.qpos[self.qpos_index].copy()
 
+    def scale_for_period(self, period_s):
+        """Use the same rate caps in SI units for each experimental action period."""
+        reference = self.config.get("timing", {}).get("rate_reference_period_s")
+        if reference is not None:
+            if not np.isfinite(reference) or reference <= 0:
+                raise ValueError("rate_reference_period_s must be positive")
+            self.xyz_scale *= period_s / reference
+            self.max_step *= period_s / reference
+
+    def validate(self, action):
+        action = np.asarray(action, dtype=np.float64)
+        if action.shape != (self.action_dim,) or not np.isfinite(action).all() or np.any(np.abs(action) > 1):
+            raise ValueError(f"Expected {self.action_dim} finite action values in [-1, 1]")
+        return action
+
     def solve_pose(self, xyz, roll, flex=None, *, prior=None, limit_step=True):
         """Find a robot pose for a TCP command, optionally fixing the flex joint."""
         prior = self.robot.data.ctrl[self.actuators] if prior is None else np.asarray(prior)
@@ -104,19 +119,17 @@ class ActionController:
         return best[1:]
 
     def apply(self, action):
-        action = np.asarray(action, dtype=np.float64)
-        if action.shape != (self.action_dim,) or not np.isfinite(action).all() or np.any(np.abs(action) > 1):
-            raise ValueError(f"Expected {self.action_dim} finite action values in [-1, 1]")
+        action = self.validate(action)
         data = self.robot.data
         prior = data.ctrl[self.actuators].copy()
         measured_xyz = self.robot.eef_position()
         requested_xyz = measured_xyz + action[:3] * self.xyz_scale
         bounded = np.clip(requested_xyz, self.workspace[:, 0], self.workspace[:, 1])
-        wrist_delta = action[3] * self.config["roll_step_rad"]
-        flex_delta = action[4] * self.config["flex_step_rad"] if self.action_dim == 6 else None
+        wrist_delta = action[3] * self.max_step[4]
+        flex_delta = action[4] * self.max_step[3] if self.action_dim == 6 else None
         # The gripper receives its requested target even when the arm IK is rejected.
         grip = float(np.interp(action[-1], (-1, 1), self.gripper_range))
-        grip = np.clip(grip, prior[-1] - self.config["gripper_step_rad"], prior[-1] + self.config["gripper_step_rad"])
+        grip = np.clip(grip, prior[-1] - self.max_step[-1], prior[-1] + self.max_step[-1])
         grip = np.clip(grip, self.low[-1], self.high[-1])
         targets = prior.copy()
         targets[-1] = grip

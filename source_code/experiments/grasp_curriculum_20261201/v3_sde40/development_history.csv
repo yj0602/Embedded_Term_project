@@ -1,0 +1,2 @@
+timesteps,updates,wall_s,stage,episodes,pass_fraction,deterministic_pass,stage_success_rate,approach_rate,alignment_rate,grasp_rate,lift_rate,mean_closest_pregrasp_m,mean_best_pose_error_m,mean_ik_rejection_rate,mean_collision_rate,mean_saturation_rate,mean_return,mean_steps,mean_physics_time_s,confirmations,promoted,entropy_coefficient
+33000,19200,164.29699999999139,2,5,0.0,False,0.0,1.0,1.0,0.0,0.0,0.0018221443655437267,0.026969346603267698,0.0,0.0,0.0031924882629107984,15.326018393481004,213.0,8.519999999999515,0,False,0.021249279379844666

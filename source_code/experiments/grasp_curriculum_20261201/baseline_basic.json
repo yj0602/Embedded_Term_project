@@ -1,0 +1,33 @@
+{
+  "episodes": 1,
+  "seed": 22000,
+  "physics_time_s": 29.99999999999425,
+  "steps": 3000,
+  "success": false,
+  "closest_pregrasp_m": 0.06799183036970764,
+  "tilt_at_closest_deg": 44.019963739714335,
+  "yaw_at_closest_deg": 44.57397882249711,
+  "opening_at_closest_rad": 0.371123534368117,
+  "closest_grasp_m": 0.06226805487283507,
+  "maximum_cube_shift_m": 4.868891669420585e-09,
+  "gripper_range_rad": [
+    0.04041322744922172,
+    0.505000953364382
+  ],
+  "approach_steps": 0,
+  "aligned_clean_steps": 0,
+  "open_aligned_steps": 0,
+  "bilateral_steps": 0,
+  "ik_rejection_rate": 0.947,
+  "max_consecutive_ik_rejections": 1197,
+  "collision_rate": 0.004333333333333333,
+  "robot_cube_contact_rate": 0.0,
+  "action_abs_ge_0_95_rate": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ]
+}

@@ -30,6 +30,9 @@ def carry_waypoints(y, roll):
 
 
 class PlaceDiagnostic:
+    carry_grip_rad = TRANSPORT_GRIP_RAD
+    carry_targets = staticmethod(carry_waypoints)
+
     def __init__(self, env, folder, video=None):
         self.env, self.folder, self.video = env, folder, video
         self.control = DiagnosticControl(env, on_tick=self.check_tick)
@@ -139,11 +142,15 @@ class PlaceDiagnostic:
             self.failure = f"{phase}_ik_or_actuator_limit"
             self.check_tick()
             return
-        for t in np.linspace(0, 1, round(duration / 0.01) + 1)[1:]:
-            self.data.ctrl[self.arm] = start + (end - start) * (t * t * (3 - 2 * t))
+        for fraction in self.motion_fractions(duration):
+            self.data.ctrl[self.arm] = start + (end - start) * fraction
             self.control.advance(0.01)
             if self.failure or (stop_on_floor and self.support) or self.finished:
                 return
+
+    def motion_fractions(self, duration):
+        t = np.linspace(0, 1, round(duration / 0.01) + 1)[1:]
+        return t * t * (3 - 2 * t)
 
     @property
     def finished(self):
@@ -198,12 +205,12 @@ class PlaceDiagnostic:
         self.video_time = float(self.data.time) + 0.04
         self.carry_reference = self.control.eef_rotation().T @ (self.control.cube_geometry()[0] - self.control.eef_position())
         self.phase = "carry"
-        for target in np.linspace(trial.close_rad, TRANSPORT_GRIP_RAD, 31)[1:]:
+        for target in np.linspace(trial.close_rad, self.carry_grip_rad, 31)[1:]:
             self.control.set_gripper(target)
             self.wait(0.01)
             if self.failure or self.finished:
                 return self.report(trial.name, start)
-        for xyz, wrist in carry_waypoints(self.control.eef_position()[1], trial.roll):
+        for xyz, wrist in self.carry_targets(self.control.eef_position()[1], trial.roll):
             self.move("carry", xyz, wrist, 1.4)
             if self.failure or self.finished:
                 return self.report(trial.name, start)
