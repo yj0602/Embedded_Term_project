@@ -10,7 +10,7 @@ import numpy as np
 from .env import ROBOT_JOINTS
 from .inference import CONTRACT, SACInference
 from .observation import CubeDetection
-from .pipeline import make_environment, write_json
+from .pipeline import control_digest, make_environment, write_json
 
 
 def read_vector(record, key, size):
@@ -83,7 +83,9 @@ def main():
     args = parser.parse_args()
     run = json.loads((args.run_dir / "run.json").read_text(encoding="utf-8"))
     policy = SACInference(args.policy or args.run_dir / "policy_final.zip")
-    with make_environment(spawn_mode=run["spawn_mode"], fixed_spawn=run["fixed_spawn"], reward_mode=run["reward_mode"],
+    policy.verify_control_profile(control_digest(args.run_dir / "policy_control.yaml"))
+    with make_environment(spawn_mode="fixed" if run["spawn_mode"] == "curriculum" else run["spawn_mode"],
+                          fixed_spawn=run["fixed_spawn"], reward_mode=run["reward_mode"],
                           policy_config_path=args.run_dir / "policy_control.yaml") as env:
         obs, _ = env.reset(seed=run["evaluation"]["seed"])
         raw = env.unwrapped

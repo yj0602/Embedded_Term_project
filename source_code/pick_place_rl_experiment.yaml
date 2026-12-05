@@ -1,0 +1,30 @@
+# First matched comparison. Curriculum changes are applied at the next episode reset.
+curriculum:
+  mode: curriculum
+  fixed_spawn: [0.300, 0.000, 0.000]
+  stages:
+    - {name: fixed, first_step: 0, half_range: [0.0, 0.0, 0.0]}
+    - {name: near, first_step: 9000, half_range: [0.006, 0.012, 0.1745329252]}
+    - {name: medium, first_step: 18000, half_range: [0.017, 0.034, 0.7853981634]}
+    - {name: official_distribution, first_step: 27000}
+training:
+  steps: 40000
+  seed: 12
+  learning_rate: 0.0003
+  buffer_size: 100000
+  learning_starts: 1000
+  batch_size: 256
+  # Per action at 10 ms. Same horizon in the matched Basic and Shaped runs.
+  gamma: 0.997
+  tau: 0.005
+  ent_coef: auto_0.1
+  train_freq: 1
+  gradient_steps: 1
+  network_architecture: [128, 128]
+  checkpoint_frequency: 10000
+  save_replay_buffer: true
+evaluation:
+  interval: 20000
+  spawn_mode: random
+  seed: 12000
+  episodes: 2

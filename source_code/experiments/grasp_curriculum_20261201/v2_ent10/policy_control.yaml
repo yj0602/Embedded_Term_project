@@ -1,0 +1,75 @@
+# Simulation-only candidates. Hardware calibration and safety limits are pending.
+# Experimental profile. The original smoke archive keeps its bundled legacy settings.
+control_period_s: 0.01
+timing:
+  # Interpret the increments below at this reference interval for equal SI rate caps.
+  rate_reference_period_s: 0.025
+  command_latency_s: 0.0
+  # Measurements from C. Unused until the team chooses a simulation latency and period.
+  measured_hardware_period_s: null
+  measured_hardware_latency_s: null
+xyz_step_m: [0.008, 0.008, 0.005]
+roll_step_rad: 0.08
+flex_step_rad: 0.10
+gripper_target_rad: [0.055, 0.55]
+gripper_step_rad: 0.08
+tcp_workspace_m: [[0.18, 0.42], [-0.12, 0.12], [0.006, 0.12]]
+joint_limits_rad:
+  shoulder_pan: [-1.91986, 1.91986]
+  shoulder_lift: [-1.74532, 1.74532]
+  elbow_flex: [-1.69, 1.69]
+  wrist_flex: [-1.65806, 1.65806]
+  wrist_roll: [-2.74384, 2.84120]
+  gripper: [-0.17453, 1.74532]
+arm_step_rad: 0.12
+ik:
+  iterations: 45
+  damping: 0.015
+  solver_tolerance_m: 0.00001
+  accepted_residual_m: 0.001
+  backtrack: [1.0, 0.5, 0.25]
+five_dim:
+  control_period_s: 0.05
+  preferred_tilt_from_down_deg: 5.0
+  flex_candidates: 5
+  continuity_weight: 0.1
+success:
+  bilateral_and_floor_force_n: 0.02
+  release_actual_rad: 0.54
+  upright_deg: 10.0
+failure:
+  # The original floor covers this XY rectangle. Margin for a fallen cube is provisional.
+  board_xy_m: [[-0.03, 0.57], [-0.30, 0.30]]
+  drop_below_floor_m: 0.04
+observation:
+  # Idealized geometric Top mask. Real camera calibration and delay are unmeasured.
+  velocity_scale_rad_s: 8.0
+  sample_period_s: 0.10
+  age_limit_s: 0.30
+  coarse_resolution: [96, 72]
+  refine_resolution: 25
+  min_mask_hits: 8
+  min_mask_aspect: 0.50
+reward:
+  mode: basic
+  distance_approach: 4.0
+  distance_goal: 8.0
+  time_cost_per_s: 0.1
+  interference_cost: 0.05
+  success_bonus: 25.0
+  failure_penalty: 8.0
+  timeout_penalty: 3.0
+  grasp_bonus: 0.75
+  lift_bonus: 1.5
+  carry_bonus: 1.0
+  place_bonus: 1.0
+  alignment_weight: 0.25
+  lift_height_weight: 8.0
+  footprint_weight: 10.0
+  hold_weight: 1.0
+  lift_clearance_cap_m: 0.05
+  # Additional shaped potential aligns the calibrated TCP approach location before bilateral grasp.
+  grasp_pose_weight: 12.0
+  grasp_offset_m: 0.014
+  grasp_height_above_surface_m: 0.01485
+  release_bonus: 1.0

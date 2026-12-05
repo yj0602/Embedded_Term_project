@@ -1,0 +1,12 @@
+{
+  "steps_completed": 3200,
+  "replay_buffer_size": 3200,
+  "gradient_updates": 3072,
+  "actor_max_weight_change": 0.4055863916873932,
+  "training_seconds": 98.59400000001187,
+  "loaded_action_max_abs_error": 0.0,
+  "validation_seconds": 0.0,
+  "steps_per_training_wall_s": 32.456336085356256,
+  "simulated_physics_s": 63.99999999998828,
+  "simulated_s_per_training_wall_s": 0.6491267217070062
+}
