@@ -10,6 +10,7 @@ geometry:
   grasp_target_rad: 0.075
   open_target_rad: 0.25
   max_cube_shift_m: 0.010
+  push_abort_m: 0.025
   floor_lift_m: 0.020
   alignment_hold_s: 0.12
   grasp_hold_s: 0.20
@@ -22,6 +23,15 @@ stages:
   - {name: full_fixed, episode_s: 30.0}
   - {name: narrow_xy, episode_s: 30.0, half_range: [0.010, 0.020, 0.0]}
   - {name: official_distribution, episode_s: 30.0}
+# Training episodes only. Evaluation always starts from the official ready pose.
+training_starts:
+  probability: 0.5
+  xy_m: 0.008
+  height_m: [0.013, 0.065]
+  opening_rad: [0.15, 0.45]
+  flex_rad: [1.13, 1.65]
+  roll_rad: 0.15
+  tilt_rad: 0.45
 reward:
   tcp_progress: 9.0
   orientation: 8.0
@@ -38,29 +48,30 @@ reward:
   collision_per_s: 16.0
   ik_per_s: 6.0
   saturation_per_s: 3.0
-  failure_cost: 5.0
+  failure_cost: 2.0
   collision_abort_s: 0.18
   ik_abort_s: 0.50
 training:
   steps: 240000
   seed: 12
   workers: 6
-  eval_interval_steps: 12000
+  eval_interval_steps: 6000
   checkpoint_interval_steps: 12000
   initial_random_steps: 1200
-  stage_warmup_steps: 6000
+  stage_warmup_steps: 3000
   # Renew exploration when the objective changes.
   stage_entropy_coefficient: 0.05
   train_freq: 4
-  gradient_steps: 8
+  gradient_steps: 16
   batch_size: 128
   hidden_units: [128, 128]
   learning_rate: 0.0003
   discount_time_s: 3.0
   buffer_size: 300000
-  # State-dependent noise held for 0.16 s moves the arm further than independent 10 ms noise.
+  # State-dependent noise held for 0.16 s at the 40 ms cadence moves the arm further than independent noise.
   use_sde: true
-  sde_sample_freq: 16
+  sde_sample_freq: 4
+  target_entropy: -3.0
   max_stale_evaluations: 8
 evaluation:
   first_seed: 22000

@@ -111,6 +111,7 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
         self._failure = ""
         self._pending.clear()
         self._loaded_grip = False
+        self._bilateral_streak_ticks = 0
         self._released = False
         self.observation.reset()
         reset_detector = getattr(self.detector, "reset", None)
@@ -146,7 +147,7 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
         min_margin = float("inf")
         minimum_clearance = float("inf")
         ticks = bilateral_ticks = unsupported_ticks = 0
-        losses = loaded_ticks = 0
+        losses = loaded_ticks = longest_bilateral_ticks = 0
         for _ in range(self._control_ticks):
             if self._pending and self._pending[0][0] <= self._physics_ticks:
                 command = self.controller.apply(self._pending.popleft()[1])
@@ -168,6 +169,8 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
             floor_supported = contacts["floor_n"] >= threshold
             ticks += 1
             bilateral_ticks += bool(bilateral)
+            self._bilateral_streak_ticks = self._bilateral_streak_ticks + 1 if bilateral else 0
+            longest_bilateral_ticks = max(longest_bilateral_ticks, self._bilateral_streak_ticks)
             unsupported_ticks += not floor_supported
             minimum_clearance = min(minimum_clearance, clearance)
             open_reached = q[-1] >= success_config["release_actual_rad"]
@@ -206,6 +209,7 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
             commands_applied=commands_applied, commands_rejected=commands_rejected,
             contact_loss_events=losses, loaded_physics_ticks=loaded_ticks, released=self._released,
             decision_physics_ticks=ticks, bilateral_physics_ticks=bilateral_ticks,
+            longest_bilateral_contact_s=longest_bilateral_ticks * self.model.opt.timestep,
             unsupported_physics_ticks=unsupported_ticks, minimum_clearance_m=minimum_clearance,
             robot_qpos_rad=q,
             tcp_xyz_m=tcp,

@@ -92,6 +92,34 @@ class VisualizeTests(unittest.TestCase):
         playback.key(ord(" "))
         self.assertTrue(playback.paused)
 
+    def test_paused_overlay_freezes_before_the_first_action_and_clears_on_resume(self):
+        selection = visualize.Selection(visualize.PRESETS["shaped"])
+        geometry = load_config(visualize.SOURCE_ROOT / "grasp_curriculum.yaml")["geometry"]
+        playback = visualize.Playback(1.0)
+        playback.key(ord(" "))
+        titles = []
+
+        class ResumeViewer(visualize.NoViewer):
+            def set_texts(self, texts):
+                titles.append(texts[3].splitlines()[0])
+
+            def sync(self):
+                if playback.paused:
+                    self_test.assertEqual(env.unwrapped.data.time, 0.0)
+                    playback.key(ord(" "))
+
+        self_test = self
+        with visualize.build_environment(selection, spawn="fixed", stage=None, trial=None,
+                                         profile=selection.profile, render_mode=None) as env:
+            source = visualize.PolicySource(selection.load())
+            monitor = visualize.Monitor(env.unwrapped, geometry, interval_s=1)
+            summary, outcome = visualize.play_episode(
+                env, source, monitor, ResumeViewer(), playback, seed=22000, realtime=False, max_time_s=0.01,
+                out=lambda line: None,
+            )
+        self.assertEqual(titles, ["PAUSED at 0.00 s (Space to resume)", "SAC  x1"])
+        self.assertEqual((outcome, summary["steps"]), ("done", 1))
+
 
 if __name__ == "__main__":
     unittest.main()

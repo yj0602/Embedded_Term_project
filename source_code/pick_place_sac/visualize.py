@@ -189,6 +189,8 @@ class Monitor:
         )
 
     def overlay(self, title):
+        if self.row is None:
+            return "", title
         r = self.row
         names = ("", "time", "TCP xyz [m]", "pregrasp / tilt", "gripper actual / target", "both jaws",
                  "cube lift", "IK rejected", "collision", "milestones", "success")
@@ -351,6 +353,11 @@ def open_viewer(env, playback, camera):
     return OverlayViewer(viewer)
 
 
+def show_overlay(viewer, monitor, title):
+    names, values = monitor.overlay(title)
+    viewer.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_TOPLEFT, names, values))
+
+
 def play_episode(env, source, monitor, viewer, playback, *, seed, recorder=None, rows=None, realtime=True,
                  max_time_s=None, out=print, frame_s=1 / 60):
     """Run one deterministic episode. Returns (summary, 'done'|'closed'|'restart'|'next')."""
@@ -364,6 +371,7 @@ def play_episode(env, source, monitor, viewer, playback, *, seed, recorder=None,
     outcome = "done"
     sim_anchor, wall_anchor, speed = 0.0, time.perf_counter(), playback.speed
     last_frame = 0.0
+    pause_visible = False
     while not done:
         if not viewer.is_running():
             outcome = "closed"
@@ -374,6 +382,9 @@ def play_episode(env, source, monitor, viewer, playback, *, seed, recorder=None,
             outcome = request or "restart"
             break
         if playback.paused:
+            if not pause_visible:
+                show_overlay(viewer, monitor, f"PAUSED at {raw.data.time:.2f} s (Space to resume)")
+                pause_visible = True
             viewer.sync()
             raw.data.xfrc_applied[:] = 0.0
             time.sleep(0.02)
@@ -389,9 +400,9 @@ def play_episode(env, source, monitor, viewer, playback, *, seed, recorder=None,
             recorder.capture(raw, f"{source.label.split()[0]} seed {seed}  {monitor.caption()}")
         done = terminated or truncated or (max_time_s is not None and info["physics_time_s"] >= max_time_s - 1e-9)
         now = time.perf_counter()
-        if done or now - last_frame >= frame_s:
-            names, values = monitor.overlay(f"{source.label}  x{playback.speed:g}")
-            viewer.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_TOPLEFT, names, values))
+        if done or pause_visible or now - last_frame >= frame_s:
+            show_overlay(viewer, monitor, f"{source.label}  x{playback.speed:g}")
+            pause_visible = False
             viewer.sync()
             # Mouse perturbation would silently change the deterministic rollout.
             raw.data.xfrc_applied[:] = 0.0
@@ -407,7 +418,8 @@ def play_episode(env, source, monitor, viewer, playback, *, seed, recorder=None,
 
 
 def build_environment(selection, *, spawn, stage, trial, profile, render_mode):
-    raw = PolicyPickPlaceEnv(reward_mode="basic", policy_config_path=profile, render_mode=render_mode)
+    raw = PolicyPickPlaceEnv(reward_mode="shaped" if stage is not None else "basic",
+                             policy_config_path=profile, render_mode=render_mode)
     if stage is not None:
         return GraspCurriculumEnv(raw, stage, load_config(selection.curriculum))
     if trial is not None:
@@ -491,13 +503,15 @@ def main(argv=None):
         profile = selection.profile
         source = PolicySource(selection.load())
         placement = f"stage {args.stage}" if args.stage else args.spawn
-        print(f"Policy: {selection.policy}\nProfile: {profile}", flush=True)
+        print(f"Policy: {selection.policy} ({source.policy.model.num_timesteps:,} training steps)\n"
+              f"Profile: {profile}", flush=True)
     print(f"Mode: {source.label} | spawn: {placement} | deterministic | simulation only", flush=True)
     geometry_file = selection.curriculum if selection and selection.curriculum else SOURCE_ROOT / "grasp_curriculum.yaml"
     geometry = load_config(geometry_file)["geometry"]
     env = build_environment(selection, spawn=args.spawn, stage=args.stage, trial=trial, profile=profile,
                             render_mode="rgb_array" if args.record else None)
     raw = env.unwrapped
+    print(f"Control period: {raw.control_period_s * 1000:g} ms", flush=True)
     playback = Playback(args.speed)
     monitor = Monitor(raw, geometry, interval_s=args.print_interval)
     recorder = viewer = None
@@ -523,6 +537,9 @@ def main(argv=None):
             print(json.dumps(summary, ensure_ascii=False), flush=True)
             index += 1
         if args.hold and not args.headless and outcome != "closed":
+            last = summaries[-1]
+            reason = last["end_reason"] or outcome
+            show_overlay(viewer, monitor, f"FINISHED at {last['physics_time_s']:.2f} s ({reason})")
             print("Playback finished. Close the window or press Ctrl+C.", flush=True)
             while viewer.is_running():
                 viewer.sync()
