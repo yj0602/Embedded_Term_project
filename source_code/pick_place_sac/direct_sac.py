@@ -1027,15 +1027,12 @@ def run_policy_episode(cenv, policy, case):
 
 
 def main():
-    root = Path(__file__).resolve().parents[3] / "grasp_curriculum_20261201"
-    teacher = root / "codex_placement_precision_20261202_182903" / "supervised_soft" / "policy_bc_300.zip"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("train", "eval"))
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--teacher", type=Path, default=teacher, help="44D expert, used only to create start states")
-    parser.add_argument("--control", type=Path, default=teacher.parent / "policy_control.yaml")
-    parser.add_argument("--calibration", type=Path,
-                        default=root / "codex_full_task_20261202_105645" / "combined_wide.json")
+    parser.add_argument("--teacher", type=Path, required=True, help="44D expert, used only to create start states")
+    parser.add_argument("--control", type=Path, required=True)
+    parser.add_argument("--calibration", type=Path, required=True)
     parser.add_argument("--resume", type=Path, help="Earlier run directory to continue from (new --run-dir)")
     parser.add_argument("--steps", type=int, default=60000)
     parser.add_argument("--seed", type=int, default=7)
