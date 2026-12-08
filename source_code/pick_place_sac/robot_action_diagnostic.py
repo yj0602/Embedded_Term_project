@@ -12,7 +12,7 @@ from .action_mapping import action_steps, rate_limited_targets, validate_action
 from .diagnostic_protocol import (
     ACK_TOL_RAD, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, DRIVER_NAME, FEEDBACK_TIMEOUT_S, HEARTBEAT_PERIOD_S,
     HEARTBEAT_TOPIC, PERIOD_S, STATUS_TOPIC, STEP_RAD, TARGET_TOPIC, TRACK_TOL_RAD, Profile,
-    validate_goal,
+    WRIST_ROLL_INDEX, WRIST_ROLL_STEP_MAX_RAD, validate_goal,
 )
 from .real_robot_ik import preview_target, tcp_pose
 from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, joint_message_record
@@ -26,6 +26,7 @@ def plan_action(kind, values, measured, prior, profile):
     measured, prior = np.asarray(measured, dtype=float), np.asarray(prior, dtype=float)
     validate_goal(prior, measured, prior, profile)
     gripper_range = profile.control["gripper_target_rad"]
+    step_limit = STEP_RAD
     action = np.zeros(6)
     action[5] = np.interp(prior[5], gripper_range, [-1., 1.])
     if kind == "action":
@@ -34,6 +35,12 @@ def plan_action(kind, values, measured, prior, profile):
         action[:3] = values
     elif kind == "roll":
         action[3] = values
+    elif kind == "roll_rad":
+        step_limit = WRIST_ROLL_STEP_MAX_RAD
+        if not np.isfinite(values) or abs(values) > step_limit:
+            raise ValueError(f"Wrist Roll displacement must be within ±{step_limit} rad")
+        _, steps = action_steps(profile.control, PERIOD_S)
+        action[3] = values / steps[WRIST_ROLL_INDEX]
     elif kind == "flex":
         action[4] = values
     else:
@@ -57,10 +64,10 @@ def plan_action(kind, values, measured, prior, profile):
             requested_angle = np.interp(action[5], [-1., 1.], gripper_range)
             goal[5] = np.clip(requested_angle, prior[5] - steps[5], prior[5] + steps[5])
         else:
-            axis, component = (4, 3) if kind == "roll" else (3, 4)
+            axis, component = (WRIST_ROLL_INDEX, 3) if kind in ("roll", "roll_rad") else (3, 4)
             goal[axis] += action[component] * steps[axis]
         goal = np.clip(goal, profile.low, profile.high)
-    goal = rate_limited_targets(prior, goal, np.full_like(prior, STEP_RAD), uniform=True)
+    goal = rate_limited_targets(prior, goal, np.full_like(prior, step_limit), uniform=True)
     validate_goal(goal, measured, prior, profile)
     solved, _ = tcp_pose(goal)
     if kind == "xyz" and np.any(action[:3]) and np.dot(solved - xyz, action[:3]) <= 0.:
@@ -192,7 +199,7 @@ def await_stop(io, session, clock):
     return False, "jetson_stop_status_unavailable"
 
 
-def track_target(io, goal, ticket, sent_at, session, clock):
+def track_target(io, goal, ticket, sent_at, session, clock, result):
     until = sent_at + COMMAND_TIMEOUT_S
     heartbeat_at = sent_at
     while clock() < until:
@@ -208,8 +215,16 @@ def track_target(io, goal, ticket, sent_at, session, clock):
             raise ValueError("guarded_driver_unavailable_or_stopped")
         acknowledged = status.value.get("accepted_ticket") == ticket
         if acknowledged and min(joint.arrival, applied.arrival) > sent_at:
-            if (np.max(np.abs(np.asarray(applied.value) - goal)) <= ACK_TOL_RAD
-                    and np.max(np.abs(np.asarray(joint.value) - goal)) <= TRACK_TOL_RAD):
+            write_error = np.abs(np.asarray(applied.value) - goal)
+            tracking_error = np.abs(np.asarray(joint.value) - goal)
+            movement = abs(joint.value[WRIST_ROLL_INDEX] - result["measured_rad"][WRIST_ROLL_INDEX])
+            result.update(
+                last_measured_rad=list(joint.value), last_transmitted_rad=list(applied.value),
+                max_write_error_rad=float(np.max(write_error)),
+                max_tracking_error_rad=float(np.max(tracking_error)),
+                wrist_roll_peak_movement_rad=float(max(result.get("wrist_roll_peak_movement_rad", 0.), movement)),
+            )
+            if np.max(write_error) <= ACK_TOL_RAD and np.max(tracking_error) <= TRACK_TOL_RAD:
                 return joint.value
         if now >= heartbeat_at and acknowledged and status.value.get("ticket"):
             io.heartbeat(status.value["ticket"])
@@ -236,7 +251,7 @@ def run_once(io, kind, values, profile, *, execute=False, clock=time.monotonic):
         result["hardware_output"] = True
         ticket = state["ticket"]
         io.send_target(goal.tolist(), ticket)
-        result["measured_after_rad"] = track_target(io, goal, ticket, sent_at, session, clock)
+        result["measured_after_rad"] = track_target(io, goal, ticket, sent_at, session, clock, result)
         result["status"] = "settled"
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         result["reason"] = str(exc)
@@ -281,12 +296,14 @@ def main():
     action.add_argument("--action", type=float, nargs=6, metavar="A", help="Normalized XYZ, roll, flex, gripper target")
     action.add_argument("--xyz", type=float, nargs=3, metavar="A", help="Move the TCP with wrist and gripper held")
     action.add_argument("--wrist-roll", dest="roll", type=float, metavar="A", help="Move only the wrist-roll joint")
+    action.add_argument("--wrist-roll-rad", dest="roll_rad", type=float, metavar="RAD",
+                        help=f"Request only Wrist Roll displacement in radians, up to ±{WRIST_ROLL_STEP_MAX_RAD}")
     action.add_argument("--wrist-flex", dest="flex", type=float, metavar="A", help="Move only the wrist-flex joint")
     action.add_argument("--gripper", choices=("open", "close"), help="Take a small step toward the selected gripper limit")
     args = parser.parse_args()
     if args.execute and not args.live:
         parser.error("--execute requires --live and the guarded Jetson driver")
-    kind, values = next((name, getattr(args, name)) for name in ("action", "xyz", "roll", "flex", "gripper")
+    kind, values = next((name, getattr(args, name)) for name in ("action", "xyz", "roll", "roll_rad", "flex", "gripper")
                         if getattr(args, name) is not None)
     try:
         profile = Profile.load(args.control)

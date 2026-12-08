@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 import sys
 from types import SimpleNamespace
 import unittest
@@ -10,7 +11,7 @@ from pick_place_sac.arm_io_feedback import AppliedTargetBus
 from pick_place_sac.diagnostic_arm import DiagnosticArmMixin
 from pick_place_sac.diagnostic_protocol import (
     ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, HEARTBEAT_TIMEOUT_S, HEARTBEAT_TOPIC, STATUS_TOPIC,
-    STEP_RAD, TARGET_TOPIC, TICKET_TIMEOUT_S, Profile,
+    STEP_RAD, TARGET_TOPIC, TICKET_TIMEOUT_S, WRIST_ROLL_STEP_MAX_RAD, Profile,
 )
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.robot_action_diagnostic import Feedback, RosDiagnostic, plan_action, run_once
@@ -281,12 +282,49 @@ class RobotActionDiagnosticTests(unittest.TestCase):
     def test_command_timeout_stops_even_if_heartbeats_continue(self):
         self.arm()
         transport = LocalTransport(self.driver, self.clock, fault="does_not_settle")
-        result = run_once(transport, "roll", .1, self.profile, execute=True, clock=self.clock.monotonic)
+        result = run_once(transport, "roll_rad", .016, self.profile, execute=True, clock=self.clock.monotonic)
         self.assertEqual(result["status"], "blocked")
         self.assertIn("timeout", result["reason"])
         self.assertEqual(result["stop_reason"], "command_timeout")
         self.assertTrue(result["torque_off_confirmed"])
+        self.assertAlmostEqual(result["max_write_error_rad"], 0.)
+        self.assertAlmostEqual(result["max_tracking_error_rad"], .016)
+        self.assertEqual(result["wrist_roll_peak_movement_rad"], 0.)
         self.assertLessEqual(self.clock.monotonic() - self.driver._diag_command_at, COMMAND_TIMEOUT_S + .05)
+
+    def test_expanded_wrist_roll_step_reaches_jetson_and_keeps_other_axes_fixed(self):
+        for displacement in (.016, -WRIST_ROLL_STEP_MAX_RAD):
+            with self.subTest(displacement=displacement):
+                self.driver._measured = Q.copy()
+                self.arm()
+                transport = LocalTransport(self.driver, self.clock)
+                result = run_once(transport, "roll_rad", displacement, self.profile,
+                                  execute=True, clock=self.clock.monotonic)
+                self.assertEqual(result["status"], "settled")
+                self.assertTrue(result["torque_off_confirmed"])
+                np.testing.assert_allclose(self.driver.forwarded[-1] - Q, [0, 0, 0, 0, displacement, 0])
+
+    def test_wrist_roll_expansion_rejects_out_of_range_and_mixed_goals(self):
+        with self.assertRaisesRegex(ValueError, "Wrist Roll displacement"):
+            plan_action("roll_rad", .033, Q, Q, self.profile)
+        workspace = self.profile.workspace.copy()
+        workspace[1] = [-.00005, .00005]
+        with self.assertRaisesRegex(ValueError, "diagnostic_tcp_workspace"):
+            plan_action("roll_rad", .016, Q, Q, replace(self.profile, workspace=workspace))
+        high = self.profile.high.copy()
+        high[4] = .012
+        limited = plan_action("roll_rad", .016, Q, Q, replace(self.profile, high=high))
+        self.assertAlmostEqual(limited["joint_target_rad"][4], .012)
+        for roll, other in ((.033, 0.), (.016, .001)):
+            with self.subTest(roll=roll, other=other):
+                self.arm()
+                transport = LocalTransport(self.driver, self.clock)
+                transport.spin()
+                goal = Q + [0., 0., 0., other, roll, 0.]
+                transport.send_target(goal, self.driver.status["ticket"])
+                self.assertEqual(self.driver._diag_reason, "diagnostic_step_limit")
+                self.assertFalse(self.driver.forwarded)
+                self.assertFalse(self.bus.enabled)
 
     def test_serial_failure_latches_stop_unconfirmed_and_prevents_rearming(self):
         self.arm()

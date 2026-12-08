@@ -19,6 +19,8 @@ DRIVER_NAME = "arm_io"
 DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_final/policy_control.yaml"
 PERIOD_S = .04
 STEP_RAD = .008
+WRIST_ROLL_STEP_MAX_RAD = .032
+WRIST_ROLL_INDEX = JOINT_NAMES.index("wrist_roll")
 SPEED_RAD_S = .10
 TRACK_TOL_RAD = .004
 ACK_TOL_RAD = .002
@@ -63,7 +65,11 @@ def validate_goal(goal, measured, applied, profile):
             raise ValueError("diagnostic_joint_limit")
     if np.max(np.abs(measured - applied)) > TRACK_TOL_RAD:
         raise ValueError("robot_not_at_applied_target")
-    if np.max(np.abs(goal - applied)) > STEP_RAD + 1e-10:
+    delta = np.abs(goal - applied)
+    other_axes = np.arange(len(JOINT_NAMES)) != WRIST_ROLL_INDEX
+    roll_only = np.all(delta[other_axes] <= 1e-10)
+    step_limit = WRIST_ROLL_STEP_MAX_RAD if roll_only else STEP_RAD
+    if np.max(delta) > step_limit + 1e-10:
         raise ValueError("diagnostic_step_limit")
     if goal[-1] != applied[-1] and not profile.control["gripper_target_rad"][0] <= goal[-1] <= profile.control["gripper_target_rad"][1]:
         raise ValueError("diagnostic_gripper_limit")
