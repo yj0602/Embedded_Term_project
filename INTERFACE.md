@@ -6,7 +6,7 @@ SAC 아카이브 식별자는 `pick-place-obs33-action6-v1`이다. 정책 로딩
 
 Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targets`, `/pickplace/cube`를 받아 40 ms마다 추론한다. TCP는 같은 관절 샘플에서 FK로 계산한다. 선택 출력 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 진단 메시지다. 실행과 기록 재생은 [정책 연동 문서](POLICY_INTEGRATION.md#ros-2-후보-출력과-기록-재생)를 따른다.
 
-하드웨어 진단 모드의 1회 관절 목표는 `/robot/diagnostic_joint_targets`의 `sensor_msgs/msg/JointState`로 보낸다. 명령은 여섯 관절의 절대 각도(rad)다. `/robot/diagnostic_heartbeat`의 `std_msgs/msg/Header`와 `/robot/diagnostic_status`의 `std_msgs/msg/String`은 통신 유지와 정지 확인에 사용한다. Jetson의 `arm_io_feedback --diagnostic`이 이 인터페이스를 연다.
+하드웨어 진단 모드의 1회 관절 목표는 `/robot/diagnostic_joint_targets`의 `sensor_msgs/msg/JointState`로 보낸다. 명령은 여섯 관절의 절대 각도(rad)다. Jetson이 `/robot/diagnostic_status`의 `std_msgs/msg/String`으로 발급한 일회용 토큰을 목표의 `header.frame_id` 또는 `/robot/diagnostic_heartbeat`의 `std_msgs/msg/Header.frame_id`에 넣는다. 이 진단 토픽에서 `frame_id`는 좌표계 이름 대신 토큰을 운반한다. Jetson의 `arm_io_feedback --diagnostic`이 이 인터페이스를 연다.
 
 A의 학습 실험도 같은 배열 계약을 사용한다. 동봉된 기존 Dry-run 아카이브와 기본 환경은 기존 제어 프로필을 사용한다. 새 실험 아카이브는 함께 저장된 `policy_control.yaml`과 `run.json`의 실제 유효 증분·주기·지연을 사용한다. 새 아카이브의 Dry-run 및 평가는 설정 해시를 대조한다. C의 실측 주기와 지연은 아직 입력되지 않았다. [실험용 설정과 검증](RL_TRAINING.md)
 

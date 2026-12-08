@@ -27,7 +27,7 @@ COMMAND_TIMEOUT_S = .75
 HEARTBEAT_PERIOD_S = .05
 HEARTBEAT_TIMEOUT_S = .25
 FEEDBACK_TIMEOUT_S = .20
-MAX_CLOCK_LEAD_NS = 50_000_000
+TICKET_TIMEOUT_S = .20
 
 
 @dataclass(frozen=True)
@@ -51,11 +51,6 @@ class Profile:
             raise ValueError("Invalid diagnostic joint, workspace or gripper limits")
         digest = sha256(json.dumps(control, sort_keys=True, allow_nan=False).encode()).hexdigest()
         return cls(control, limits[:, 0], limits[:, 1], workspace, digest)
-
-
-def stamp_is_fresh(stamp, now_ns, max_age_s=FEEDBACK_TIMEOUT_S):
-    return (type(stamp) is int and stamp > 0
-            and -MAX_CLOCK_LEAD_NS <= now_ns - stamp <= round(max_age_s * 1e9))
 
 
 def validate_goal(goal, measured, applied, profile):

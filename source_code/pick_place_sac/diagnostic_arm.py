@@ -2,14 +2,15 @@
 
 import json
 import time
+from uuid import uuid4
 
 import numpy as np
 
 from .diagnostic_protocol import (
-    ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, FEEDBACK_TIMEOUT_S, HEARTBEAT_TIMEOUT_S, MAX_CLOCK_LEAD_NS,
-    HEARTBEAT_TOPIC, STATUS_TOPIC, TARGET_TOPIC, stamp_is_fresh, validate_goal,
+    ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, FEEDBACK_TIMEOUT_S, HEARTBEAT_TIMEOUT_S, TICKET_TIMEOUT_S,
+    HEARTBEAT_TOPIC, STATUS_TOPIC, TARGET_TOPIC, validate_goal,
 )
-from .record_robot_feedback import JOINT_NAMES, header_stamp_ns
+from .record_robot_feedback import JOINT_NAMES
 
 
 class DiagnosticArmMixin:
@@ -28,12 +29,11 @@ class DiagnosticArmMixin:
         self._control_timer = self.create_timer(1. / config.control_hz, self._control_step, clock=steady_clock)
         self._diag_profile = profile
         self._diag_armed_at = None
-        self._diag_arm_stamp = 0
+        self._diag_session = None
+        self._diag_tickets = {}
         self._diag_heartbeat = None
-        self._diag_heartbeat_stamp = 0
         self._diag_command_at = None
-        self._diag_command_stamp = 0
-        self._diag_last_clock = None
+        self._diag_accepted_ticket = None
         self._diag_state, self._diag_reason = "stop_unconfirmed", "startup"
         self._diag_string = String
         for topic in (STATUS_TOPIC, HEARTBEAT_TOPIC, TARGET_TOPIC):
@@ -62,6 +62,7 @@ class DiagnosticArmMixin:
         self._moving_to_target = False
         self._commanded = None
         self._targets.clear()
+        self._diag_tickets.clear()
         self._diag_state, self._diag_reason = "stop_unconfirmed", reason
         try:
             self._bus.disable_torque()
@@ -96,34 +97,31 @@ class DiagnosticArmMixin:
             self._stop_diagnostic("torque_enable_failed")
             return response
         self._diag_armed_at = time.monotonic()
-        self._diag_arm_stamp = self.get_clock().now().nanoseconds
+        self._diag_session = uuid4().hex
+        self._diag_tickets.clear()
         self._diag_heartbeat = self._diag_command_at = None
-        self._diag_heartbeat_stamp = self._diag_command_stamp = 0
-        self._diag_last_clock = self._diag_arm_stamp
+        self._diag_accepted_ticket = None
         self._diag_state, self._diag_reason = "armed", ""
         return response
 
     def _heartbeat_fresh(self, now):
         return self._diag_heartbeat is not None and 0. <= now - self._diag_heartbeat <= HEARTBEAT_TIMEOUT_S
 
+    def _consume_ticket(self, ticket, now):
+        issued_at = self._diag_tickets.pop(ticket, None)
+        return issued_at is not None and now - issued_at < TICKET_TIMEOUT_S
+
     def _on_diagnostic_heartbeat(self, message):
-        if self._diag_state not in ("armed", "active"):
+        if self._diag_state != "active":
             return
         now = time.monotonic()
-        now_ns = self.get_clock().now().nanoseconds
-        stamp = message.stamp.sec * 1_000_000_000 + message.stamp.nanosec
-        if (stamp <= self._diag_heartbeat_stamp or not stamp_is_fresh(stamp, now_ns)
-                or stamp < self._diag_arm_stamp - MAX_CLOCK_LEAD_NS):
-            return
-        # A late message cannot renew an already expired session.
-        if self._diag_heartbeat is not None and not self._heartbeat_fresh(now):
-            self._stop_diagnostic("heartbeat_timeout")
-            return
-        self._diag_heartbeat, self._diag_heartbeat_stamp = now, stamp
+        fault = self._fault(now)
+        if fault:
+            self._stop_diagnostic(fault)
+        elif self._consume_ticket(message.frame_id, now):
+            self._diag_heartbeat = now
 
-    def _fault(self, now, now_ns):
-        if self._diag_last_clock is not None and now_ns < self._diag_last_clock:
-            return "ros_clock_rewound"
+    def _fault(self, now):
         if not self._read_fresh(now):
             return "joint_feedback_timeout"
         if self._bus.write_failed:
@@ -140,15 +138,13 @@ class DiagnosticArmMixin:
         if self._diag_state != "armed":
             return
         now = time.monotonic()
-        now_ns = self.get_clock().now().nanoseconds
-        fault = self._fault(now, now_ns)
+        fault = self._fault(now)
         if fault:
             self._stop_diagnostic(fault)
             return
-        stamp = header_stamp_ns(message)
-        if (not self._heartbeat_fresh(now) or stamp < self._diag_arm_stamp - MAX_CLOCK_LEAD_NS
-                or not stamp_is_fresh(stamp, now_ns)):
-            self._stop_diagnostic("unleased_or_stale_target")
+        ticket = message.header.frame_id
+        if not self._consume_ticket(ticket, now):
+            self._stop_diagnostic("expired_or_unknown_target_ticket")
             return
         try:
             if tuple(message.name) != JOINT_NAMES:
@@ -161,7 +157,9 @@ class DiagnosticArmMixin:
         except (TypeError, ValueError) as exc:
             self._stop_diagnostic(str(exc))
             return
-        self._diag_command_at, self._diag_command_stamp = now, stamp
+        self._diag_command_at = self._diag_heartbeat = now
+        self._diag_accepted_ticket = ticket
+        self._diag_tickets.clear()
         self._diag_state = "active"
         super()._on_target(message)
 
@@ -169,18 +167,22 @@ class DiagnosticArmMixin:
         now = time.monotonic()
         now_ns = self.get_clock().now().nanoseconds
         if self._diag_state in ("armed", "active"):
-            fault = self._fault(now, now_ns)
+            fault = self._fault(now)
             if fault:
                 self._stop_diagnostic(fault)
             else:
-                self._diag_last_clock = now_ns
                 super()._control_step()
                 if self._bus.write_failed:
                     self._stop_diagnostic("serial_write_failed")
+        ticket = None
+        if self._diag_state in ("armed", "active"):
+            self._diag_tickets = {key: issued for key, issued in self._diag_tickets.items()
+                                  if now - issued < TICKET_TIMEOUT_S}
+            ticket = uuid4().hex
+            self._diag_tickets[ticket] = now
         self._diag_status.publish(self._diag_string(data=json.dumps(dict(
             state=self._diag_state, reason=self._diag_reason, stamp_ns=now_ns,
-            heartbeat_ready=self._diag_state == "armed" and self._heartbeat_fresh(now),
-            arm_stamp_ns=self._diag_arm_stamp, accepted_stamp_ns=self._diag_command_stamp,
+            session=self._diag_session, ticket=ticket, accepted_ticket=self._diag_accepted_ticket,
             control_sha256=self._diag_profile.digest,
         ))))
 

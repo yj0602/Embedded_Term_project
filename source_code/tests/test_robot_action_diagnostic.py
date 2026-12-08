@@ -10,7 +10,7 @@ from pick_place_sac.arm_io_feedback import AppliedTargetBus
 from pick_place_sac.diagnostic_arm import DiagnosticArmMixin
 from pick_place_sac.diagnostic_protocol import (
     ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, HEARTBEAT_TIMEOUT_S, HEARTBEAT_TOPIC, STATUS_TOPIC,
-    STEP_RAD, TARGET_TOPIC, Profile,
+    STEP_RAD, TARGET_TOPIC, TICKET_TIMEOUT_S, Profile,
 )
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.robot_action_diagnostic import Feedback, RosDiagnostic, plan_action, run_once
@@ -35,8 +35,8 @@ def stamp(ns):
     return SimpleNamespace(sec=sec, nanosec=nanosec)
 
 
-def command(ns, joints, names=JOINT_NAMES):
-    return SimpleNamespace(header=SimpleNamespace(stamp=stamp(ns)), position=joints, name=names)
+def command(ns, joints, names=JOINT_NAMES, *, ticket=""):
+    return SimpleNamespace(header=SimpleNamespace(stamp=stamp(ns), frame_id=ticket), position=joints, name=names)
 
 
 class FakeBus:
@@ -151,14 +151,17 @@ class LocalTransport:
     def only_guarded_driver(self):
         return self.fault != "wrong_driver"
 
-    def heartbeat(self):
-        self.driver._on_diagnostic_heartbeat(SimpleNamespace(stamp=stamp(self.clock.now().nanoseconds)))
+    def heartbeat(self, ticket):
+        self.driver._on_diagnostic_heartbeat(SimpleNamespace(
+            frame_id=ticket, stamp=stamp(self.clock.now().nanoseconds + 100_000_000)))
 
-    def send_target(self, angles):
+    def send_target(self, angles, ticket):
         self.commands += 1
-        ns = self.clock.now().nanoseconds
-        self.driver._on_diagnostic_target(command(ns, np.asarray(angles)))
-        return ns
+        self.driver._on_diagnostic_target(command(
+            self.clock.now().nanoseconds + 100_000_000, np.asarray(angles), ticket=ticket))
+
+    def request_stop(self):
+        self.driver._on_set_torque(SimpleNamespace(data=False), SimpleNamespace())
 
 
 def ros_types():
@@ -169,6 +172,7 @@ def ros_types():
     return {
         "rclpy.clock": SimpleNamespace(Clock=Mock(), ClockType=SimpleNamespace(STEADY_TIME=1)),
         "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=1)),
+        "std_srvs.srv": SimpleNamespace(SetBool=SimpleNamespace(Request=SimpleNamespace)),
         "sensor_msgs.msg": SimpleNamespace(JointState=JointState),
         "std_msgs.msg": SimpleNamespace(Header=type("Header", (), {}), String=SimpleNamespace),
     }
@@ -237,10 +241,10 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         node.get_clock.return_value.now.return_value = SimpleNamespace(nanoseconds=ns, to_msg=lambda: stamp(ns))
         ros = RosDiagnostic(node, Mock(), execute=True)
         goal = result["joint_target_rad"]
-        self.assertEqual(ros.send_target(goal), ns)
+        ros.send_target(goal, "target-ticket")
         self.assertEqual([call.args[1] for call in node.create_publisher.call_args_list], [TARGET_TOPIC, HEARTBEAT_TOPIC])
         message = ros.target_pub.publish.call_args.args[0]
-        self.assertEqual(message.header.frame_id, "base_link")
+        self.assertEqual(message.header.frame_id, "target-ticket")
         self.assertEqual((message.name, message.position), (list(JOINT_NAMES), goal))
 
     def test_ik_rejection_sends_no_goal_and_releases_armed_driver(self):
@@ -303,15 +307,42 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         goal[4] += STEP_RAD
         self.driver._on_target(command(self.clock.now().nanoseconds, goal))
         self.assertFalse(self.driver.forwarded)
-        transport.heartbeat()
-        self.driver._on_diagnostic_target(command(self.clock.now().nanoseconds - 300_000_000, goal))
-        self.assertEqual(self.driver._diag_reason, "unleased_or_stale_target")
+        transport.spin()
+        expired = self.driver.status["ticket"]
+        self.clock.seconds += TICKET_TIMEOUT_S + .01
+        transport.spin()
+        transport.send_target(goal, expired)
+        self.assertEqual(self.driver._diag_reason, "expired_or_unknown_target_ticket")
         self.assertFalse(self.driver.forwarded)
         self.arm()
-        transport.heartbeat()
-        transport.send_target(goal)
-        transport.send_target(goal)
+        transport.spin()
+        previous_session = self.driver.status["ticket"]
+        transport.request_stop()
+        self.arm()
+        transport.spin()
+        transport.send_target(goal, previous_session)
+        self.assertEqual(self.driver._diag_reason, "expired_or_unknown_target_ticket")
+        self.assertFalse(self.driver.forwarded)
+        self.arm()
+        transport.spin()
+        ticket = self.driver.status["ticket"]
+        transport.send_target(goal, ticket)
+        transport.send_target(goal, ticket)
         self.assertEqual(len(self.driver.forwarded), 1)
+
+    def test_pc_feedback_uses_local_reception_with_clock_skew(self):
+        node = Mock()
+        io = RosDiagnostic(node, Mock(), execute=False)
+        ns = self.clock.now().nanoseconds
+        node.get_clock.return_value.now.return_value.nanoseconds = ns
+        with patch("pick_place_sac.robot_action_diagnostic.time", self.clock):
+            for offset in (-100_000_000, 100_000_000):
+                io.latest.clear()
+                io.cache_sample(JOINT_TOPIC, ns + offset, Q)
+                io.cache_sample(JOINT_TOPIC, ns + offset - 1, Q + 1)
+                np.testing.assert_array_equal(io.read(JOINT_TOPIC).value, Q)
+                self.clock.seconds += .21
+                self.assertIsNone(io.read(JOINT_TOPIC))
 
     def test_no_valid_arm_or_heartbeat_cannot_leave_torque_enabled(self):
         self.arm()
@@ -321,7 +352,17 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         self.assertEqual(self.driver.status["reason"], "arming_timeout")
         self.arm()
         transport = LocalTransport(self.driver, self.clock)
-        transport.heartbeat()
+        transport.spin()
+        goal = Q.copy()
+        goal[4] += STEP_RAD
+        transport.send_target(goal, self.driver.status["ticket"])
+        transport.spin()
+        ticket = self.driver.status["ticket"]
+        transport.heartbeat(ticket)
+        last_heartbeat = self.driver._diag_heartbeat
+        transport.spin()
+        transport.heartbeat(ticket)
+        self.assertEqual(self.driver._diag_heartbeat, last_heartbeat)
         self.clock.seconds += HEARTBEAT_TIMEOUT_S + .01
         self.bus.last_read_s = self.clock.monotonic()
         self.driver._control_step()
@@ -334,10 +375,9 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         result = run_once(transport, "gripper", "open", self.profile, execute=True, clock=self.clock.monotonic)
         self.assertEqual(result["reason"], "startup_timeout_waiting_for_feedback_or_armed_driver")
         self.assertEqual(transport.commands, 0)
-        transport.heartbeat()
         goal = Q.copy()
         goal[5] += .01
-        transport.send_target(goal)
+        transport.send_target(goal, self.driver.status["ticket"])
         self.assertEqual(self.driver._diag_reason, "diagnostic_step_limit")
         self.assertFalse(self.driver.forwarded)
         self.assertFalse(self.bus.enabled)

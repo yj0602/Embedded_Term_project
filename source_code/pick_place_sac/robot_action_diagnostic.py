@@ -12,7 +12,7 @@ from .action_mapping import action_steps, rate_limited_targets, validate_action
 from .diagnostic_protocol import (
     ACK_TOL_RAD, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, DRIVER_NAME, FEEDBACK_TIMEOUT_S, HEARTBEAT_PERIOD_S,
     HEARTBEAT_TOPIC, PERIOD_S, STATUS_TOPIC, STEP_RAD, TARGET_TOPIC, TRACK_TOL_RAD, Profile,
-    stamp_is_fresh, validate_goal,
+    validate_goal,
 )
 from .real_robot_ik import preview_target, tcp_pose
 from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, joint_message_record
@@ -86,6 +86,7 @@ class RosDiagnostic:
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Header, String
+        from std_srvs.srv import SetBool
 
         self.node, self.spin_once = node, spin_once
         self.joint_type, self.header_type = JointState, Header
@@ -102,6 +103,8 @@ class RosDiagnostic:
             node.create_subscription(String, STATUS_TOPIC, self.receive_status, 1)
             self.target_pub = node.create_publisher(JointState, TARGET_TOPIC, 1)
             self.heartbeat_pub = node.create_publisher(Header, HEARTBEAT_TOPIC, 1)
+            self.torque_client = node.create_client(SetBool, "/robot/set_torque")
+            self.torque_request = SetBool.Request
 
     def receive_joint(self, message, topic):
         record = joint_message_record(message, topic, self.node.get_clock().now().nanoseconds)
@@ -117,14 +120,15 @@ class RosDiagnostic:
 
     def cache_sample(self, topic, stamp, value):
         saved = self.latest.get(topic)
-        if stamp_is_fresh(stamp, self.node.get_clock().now().nanoseconds):
-            if saved is None or stamp > saved.stamp or (stamp == saved.stamp and value is None):
-                self.latest[topic] = Feedback(stamp, time.monotonic(), value)
+        # Source stamps order samples from the same publisher. Local reception
+        # time bounds how long we reuse each sample across unsynchronized hosts.
+        if type(stamp) is int and stamp > 0 and (
+                saved is None or stamp > saved.stamp or (stamp == saved.stamp and value is None)):
+            self.latest[topic] = Feedback(stamp, time.monotonic(), value)
 
     def read(self, topic):
         sample = self.latest.get(topic)
-        if (sample is None or sample.value is None or time.monotonic() - sample.arrival > FEEDBACK_TIMEOUT_S
-                or not stamp_is_fresh(sample.stamp, self.node.get_clock().now().nanoseconds)):
+        if sample is None or sample.value is None or time.monotonic() - sample.arrival > FEEDBACK_TIMEOUT_S:
             return None
         return sample
 
@@ -135,29 +139,27 @@ class RosDiagnostic:
         endpoints = self.node.get_subscriptions_info_by_topic(TARGET_TOPIC)
         statuses = self.node.get_publishers_info_by_topic(STATUS_TOPIC)
         return ([e.node_name for e in endpoints] == [DRIVER_NAME] == [e.node_name for e in statuses]
-                and self.target_pub.get_subscription_count() == 1 and self.heartbeat_pub.get_subscription_count() == 1
-                and len(self.node.get_publishers_info_by_topic(TARGET_TOPIC)) == 1
-                and len(self.node.get_publishers_info_by_topic(HEARTBEAT_TOPIC)) == 1)
+                and self.target_pub.get_subscription_count() == 1)
 
-    def heartbeat(self):
+    def heartbeat(self, ticket):
         message = self.header_type()
-        message.stamp = self.node.get_clock().now().to_msg()
+        message.frame_id = ticket
         self.heartbeat_pub.publish(message)
 
-    def send_target(self, angles):
+    def send_target(self, angles, ticket):
         message = self.joint_type()
-        now = self.node.get_clock().now()
-        message.header.stamp = now.to_msg()
-        message.header.frame_id = "base_link"
+        message.header.frame_id = ticket
         message.name = list(JOINT_NAMES)
         message.position = angles
         self.target_pub.publish(message)
-        return now.nanoseconds
+
+    def request_stop(self):
+        if self.torque_client.service_is_ready():
+            self.torque_client.call_async(self.torque_request(data=False))
 
 
 def wait_snapshot(io, execute, profile, clock):
     deadline = clock() + DISCOVERY_TIMEOUT_S
-    heartbeat_at = float("-inf")
     while clock() < deadline:
         io.spin()
         joint = io.read(JOINT_TOPIC)
@@ -174,28 +176,23 @@ def wait_snapshot(io, execute, profile, clock):
             raise ValueError("driver_stop_unconfirmed")
         if state.get("state") != "armed" or joint is None or applied is None:
             continue
-        arm_stamp = state.get("arm_stamp_ns")
-        if state.get("heartbeat_ready") is True and type(arm_stamp) is int and arm_stamp > 0:
-            return joint, applied, arm_stamp
-        now = clock()
-        if now >= heartbeat_at:
-            io.heartbeat()
-            heartbeat_at = now + HEARTBEAT_PERIOD_S
+        if state.get("session") and state.get("ticket"):
+            return joint, applied, state
     raise ValueError("startup_timeout_waiting_for_feedback_or_armed_driver")
 
 
-def await_stop(io, arm_stamp, clock):
+def await_stop(io, session, clock):
     until = clock() + STOP_CONFIRM_S
     while clock() < until:
         io.spin()
         status = io.read(STATUS_TOPIC)
-        if status is not None and status.value.get("arm_stamp_ns") == arm_stamp:
+        if status is not None and status.value.get("session") == session:
             if status.value.get("state") in ("disarmed", "stop_unconfirmed"):
                 return status.value["state"] == "disarmed", status.value.get("reason")
     return False, "jetson_stop_status_unavailable"
 
 
-def track_target(io, goal, sent_stamp, sent_at, arm_stamp, clock):
+def track_target(io, goal, ticket, sent_at, session, clock):
     until = sent_at + COMMAND_TIMEOUT_S
     heartbeat_at = sent_at
     while clock() < until:
@@ -207,24 +204,26 @@ def track_target(io, goal, sent_stamp, sent_at, arm_stamp, clock):
         if joint is None or applied is None or status is None:
             raise ValueError("feedback_or_communication_lost")
         if (status.value.get("state") not in ("armed", "active")
-                or status.value.get("arm_stamp_ns") != arm_stamp or not io.only_guarded_driver()):
+                or status.value.get("session") != session):
             raise ValueError("guarded_driver_unavailable_or_stopped")
-        acknowledged = status.value.get("accepted_stamp_ns") == sent_stamp
+        acknowledged = status.value.get("accepted_ticket") == ticket
         if acknowledged and min(joint.arrival, applied.arrival) > sent_at:
             if (np.max(np.abs(np.asarray(applied.value) - goal)) <= ACK_TOL_RAD
                     and np.max(np.abs(np.asarray(joint.value) - goal)) <= TRACK_TOL_RAD):
                 return joint.value
-        if now >= heartbeat_at:
-            io.heartbeat()
+        if now >= heartbeat_at and acknowledged and status.value.get("ticket"):
+            io.heartbeat(status.value["ticket"])
             heartbeat_at = now + HEARTBEAT_PERIOD_S
     raise ValueError("command_timeout_without_settled_feedback")
 
 
 def run_once(io, kind, values, profile, *, execute=False, clock=time.monotonic):
     result = dict(mode="diagnostic", status="blocked", hardware_output=False)
-    arm_stamp = None
+    session = None
     try:
-        joint, applied, arm_stamp = wait_snapshot(io, execute, profile, clock)
+        joint, applied, state = wait_snapshot(io, execute, profile, clock)
+        if execute:
+            session = state["session"]
         result.update(plan_action(kind, values, joint.value, joint.value if applied is None else applied.value, profile))
         result["prior_source"] = "measured_preview" if applied is None else "transmitted_target"
         if not execute:
@@ -235,14 +234,17 @@ def run_once(io, kind, values, profile, *, execute=False, clock=time.monotonic):
             raise ValueError("zero_displacement")
         sent_at = clock()
         result["hardware_output"] = True
-        sent_stamp = io.send_target(goal.tolist())
-        result["measured_after_rad"] = track_target(io, goal, sent_stamp, sent_at, arm_stamp, clock)
+        ticket = state["ticket"]
+        io.send_target(goal.tolist(), ticket)
+        result["measured_after_rad"] = track_target(io, goal, ticket, sent_at, session, clock)
         result["status"] = "settled"
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         result["reason"] = str(exc)
     finally:
-        if arm_stamp is not None:
-            confirmed, reason = await_stop(io, arm_stamp, clock)
+        if session is not None:
+            if not result["hardware_output"]:
+                io.request_stop()
+            confirmed, reason = await_stop(io, session, clock)
             result.update(torque_off_confirmed=confirmed, stop_reason=reason)
             if not confirmed:
                 result["status"] = "stop_unconfirmed"

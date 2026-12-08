@@ -52,8 +52,8 @@
 | `/real/joint_states` | `sensor_msgs/msg/JointState` | 엔코더 측정 위치 |
 | `/robot/applied_joint_targets` | `sensor_msgs/msg/JointState` | 버스로 전송한 목표. 빈 `position`은 이전 목표의 무효 표시 |
 | `/joint_targets` | `sensor_msgs/msg/JointState` | 기존 9주차 드라이버 명령. 진단 모드에서는 입력을 무시함 |
-| `/robot/diagnostic_joint_targets` | `sensor_msgs/msg/JointState` | 승인된 1회 진단 목표. `header.stamp` 필수 |
-| `/robot/diagnostic_heartbeat` | `std_msgs/msg/Header` | PC 통신 생존 신호 |
+| `/robot/diagnostic_joint_targets` | `sensor_msgs/msg/JointState` | 승인된 1회 진단 목표. `header.frame_id`에 Jetson이 발급한 일회용 토큰을 넣음 |
+| `/robot/diagnostic_heartbeat` | `std_msgs/msg/Header` | 목표 수락 이후 PC 생존 신호. `frame_id`에 새 일회용 토큰을 넣음 |
 | `/robot/diagnostic_status` | `std_msgs/msg/String` | Jetson 동작 상태, 정지 원인, 토크 해제 확인과 설정 해시(JSON) |
 | `/robot/set_torque` | `std_srvs/srv/SetBool` | 시험 담당자의 사전 토크 활성화와 수동 해제 |
 
@@ -72,7 +72,7 @@ python3 -B -m pick_place_sac.robot_action_diagnostic \
 
 ### 6.2 Jetson 시작과 PC 상태 조회
 
-장비 담당자는 큐브와 공구를 치우고, 그리퍼 개폐 범위와 손목 주변을 비운다. 토크 해제 시 팔이 처져도 작업판·사람에 닿지 않도록 기계적으로 지지하고, 독립적인 비상 정지 수단을 담당자 손에 둔다. 같은 조의 ROS Domain ID와 RMW를 사용하고 PC·Jetson의 시계를 맞춘다. 직렬 포트는 진단 드라이버 하나만 연다.
+장비 담당자는 큐브와 공구를 치우고, 그리퍼 개폐 범위와 손목 주변을 비운다. 토크 해제 시 팔이 처져도 작업판·사람에 닿지 않도록 기계적으로 지지하고, 독립적인 비상 정지 수단을 담당자 손에 둔다. 같은 조의 ROS Domain ID와 RMW를 사용한다. 이 진단은 PC·Jetson의 절대 시각을 비교하지 않으므로 시계 동기화 없이 사용할 수 있다. 직렬 포트는 진단 드라이버 하나만 연다. PC와 Jetson에는 같은 버전의 프로젝트 코드를 사용한다.
 
 **Jetson**에서 설치된 9주차 워크스페이스를 적용한 후 프로젝트 `source_code`에서 실행한다. 시작 시 드라이버가 토크를 해제하고 각 서보의 토크 레지스터를 조회한다.
 
@@ -110,10 +110,13 @@ python3 -B -m pick_place_sac.robot_action_diagnostic --live --xyz 0 0 0.2
    ```bash
    python3 -B -m pick_place_sac.robot_action_diagnostic --live --xyz 0 0 0.2 --execute
    ```
+   CLI는 `armed` 상태와 최신 피드백을 받으면 목표를 바로 발행한다. Jetson이 첫 목표를 수락하면서 통신 watchdog을 시작하므로 목표 발행 전 별도의 heartbeat 승인 단계가 없다.
 3. 출력에서 `settled`, `torque_off_confirmed: true`, 측정 각도와 전송 목표의 차를 확인한다. 다음 손목 또는 그리퍼 시험은 새 Dry-run과 별도의 토크 활성화를 거친다. 예상 방향과 다르거나 `stop_unconfirmed`가 나오면 독립 정지 수단으로 정지하고, 통신과 자세를 확인한다. 통신이 복구된 후 Jetson에서 토크 해제 재요청과 상태 조회를 수행할 수 있다.
    ```bash
    ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: false}'
    ros2 topic echo --once /robot/diagnostic_status std_msgs/msg/String
    ```
 
-진단 목표는 관절별 최대 `0.008 rad`, 드라이버의 명령 보간은 최대 `0.10 rad/s`다. 실제 모터 속도는 실측한다. Jetson 로컬 타이머는 관절 읽기 `200 ms`, heartbeat `250 ms`, 목표 `750 ms`, 활성화 대기 `20 s`의 한계를 적용한다. PC는 목표 도달 또는 오류 뒤 heartbeat를 중지한다. Jetson은 남은 목표를 삭제하고 버스에 토크 해제를 요청한 뒤, 여섯 서보의 토크 해제 레지스터를 모두 확인한다. PC 통신이 단절되어도 Jetson 소프트웨어가 동작 중이면 이 절차는 계속된다. Jetson 전원·프로세스 장애, 직렬 버스 고장, 기계적 처짐은 현장의 독립 정지 수단과 지지가 필요하다. 실제 장비에서 watchdog 시간과 정지 거동을 확인한 후 사용한다.
+진단 목표는 관절별 최대 `0.008 rad`, 드라이버의 명령 보간은 최대 `0.10 rad/s`다. 실제 모터 속도는 실측한다. Jetson은 상태 메시지로 발급한 일회용 토큰을 자체 단조 시계 기준 `200 ms` 동안 받는다. 만료된 토큰, 이미 사용한 토큰, 이전 토크 세션의 토큰은 목표나 heartbeat에 사용할 수 없다. PC는 같은 토픽에서 수신한 메시지의 순서를 소스 타임스탬프로 확인하고, 보관 시간은 PC 로컬 수신 시각으로 잰다.
+
+Jetson 로컬 타이머는 관절 읽기 `200 ms`, heartbeat `250 ms`, 목표 `750 ms`, 활성화 대기 `20 s`의 한계를 적용한다. PC는 목표 도달 또는 오류 뒤 heartbeat를 중지한다. Jetson은 남은 목표를 삭제하고 버스에 토크 해제를 요청한 뒤, 여섯 서보의 토크 해제 레지스터를 모두 확인한다. PC 통신이 단절되어도 Jetson 소프트웨어가 동작 중이면 이 절차는 계속된다. Jetson 전원·프로세스 장애, 직렬 버스 고장, 기계적 처짐은 현장의 독립 정지 수단과 지지가 필요하다. 실제 장비에서 watchdog 시간과 정지 거동을 확인한 후 사용한다.
