@@ -31,9 +31,12 @@ import numpy as np
 import torch
 from stable_baselines3 import SAC
 
+from .improved_reward import ImprovedReward, ShapingState, yaw_error
+from .inference import ACTION_SIZE, normalized_vector
 from .policy_env import PolicyPickPlaceEnv
 from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S
 from .robust_eval import limit_rates
+from .sensor36_curriculum import FIXED_SPAWN, HAND_STARTS, STAGES, set_training_pose
 from .student_pilot import PairedEnv
 
 CONTRACT = "pick-place-sensor36-v1-action6"
@@ -116,17 +119,90 @@ class Sensor36Features:
 class Sensor36Env(PairedEnv):
     """The S1 environment (same physics, reward and tracker) returning sensor36 observations."""
 
-    def __init__(self, **kwargs):
+    def __init__(self, *, training_stage=None, **kwargs):
+        if training_stage is not None and training_stage not in STAGES:
+            raise ValueError(f"Unknown Sensor36 training stage {training_stage}")
+        self.training_stage = training_stage
+        if training_stage == 4:
+            kwargs["spawn_radius"] = np.array([.030, .060, 0.])
         super().__init__(**kwargs)
         self.features = Sensor36Features(Profile.from_env(self))
         self.observation_space = gym.spaces.Box(-4.0, 4.0, shape=(SIZE,), dtype=np.float32)
 
     def reset(self, *, seed=None, options=None):
+        if self.training_stage in (1, 2, 3):
+            options = {**(options or {}), "diagnostic_spawn": FIXED_SPAWN}
         self.features.reset()
-        return super().reset(seed=seed, options=options)
+        obs, info = super().reset(seed=seed, options=options)
+        if self.training_stage in HAND_STARTS:
+            set_training_pose(self, self.training_stage)
+            self.features.reset()
+            self.observation.reset()
+            obs = self._observe()
+        if self.training_stage is not None:
+            info["curriculum_stage"] = STAGES[self.training_stage][0]
+        return obs, info
 
     def _observe(self):
         return self.features.update(PolicyPickPlaceEnv._observe(self))
+
+
+class ImprovedSensor36Env(Sensor36Env):
+    """Replace the two basic distance rewards using simulation-only measurements."""
+
+    def __init__(self, *, reward_mode="improved", **kwargs):
+        super().__init__(**kwargs)
+        self.improved_mode = reward_mode
+        self.improved_reward = ImprovedReward(exploration=reward_mode == "improved_v2")
+        self._sample_reward_contacts = self.improved_reward.contact_sample
+
+    def reset(self, *, seed=None, options=None):
+        obs, info = super().reset(seed=seed, options=options)
+        self.improved_reward.reset(self._shaping_state())
+        info["reward_mode"] = self.improved_mode
+        return obs, info
+
+    def _shaping_state(self):
+        center, lowest, cube_rotation, _ = self._physical_snapshot()
+        tcp, tcp_rotation = self.robot.eef_position(), self.robot.eef_rotation()
+        cube_yaw = np.arctan2(cube_rotation[1, 0], cube_rotation[0, 0])
+        jaw_yaw = np.arctan2(tcp_rotation[1, 2], tcp_rotation[0, 2])
+        radial = np.arctan2(center[1], center[0])
+        direction = radial + (cube_yaw - radial + np.pi / 4) % (np.pi / 2) - np.pi / 4
+        config = self.controller.config
+        grasp_xy = center[:2] - config["reward"]["grasp_offset_m"] * np.array([np.cos(direction), np.sin(direction)])
+        grasp_z = self.surface_z_m + config["reward"]["grasp_height_above_surface_m"]
+        error_xy = np.linalg.norm(tcp[:2] - grasp_xy)
+        error_z = abs(tcp[2] - grasp_z)
+        contact = self.robot.contacts()
+        force = min(contact["fixed_n"], contact["moving_n"])
+        success = config["success"]
+        threshold = success["bilateral_and_floor_force_n"]
+        return ShapingState(
+            cube_xy=tuple(center[:2]), cube_in_tcp=tuple(tcp_rotation.T @ (center - tcp)),
+            grasp_distance=np.hypot(error_xy, error_z), grasp_xy_error=error_xy, grasp_z_error=error_z,
+            yaw_error=yaw_error(jaw_yaw, cube_yaw), tilt=np.arccos(np.clip(-tcp_rotation[2, 0], -1, 1)),
+            goal_distance=np.linalg.norm(center[:2] - self.target_center_xy_m), clearance=lowest - self.surface_z_m,
+            weaker_force=force, bilateral_streak=self._bilateral_streak_ticks * self.model.opt.timestep,
+            bilateral=force >= threshold, supported=contact["floor_n"] >= threshold,
+            upright=cube_rotation[2, 2] >= np.cos(np.deg2rad(success["upright_deg"])), inside=self.tracker.inside,
+            open_reached=self.controller.joint_positions()[-1] >= success["release_actual_rad"],
+            robot_contact=contact["robot_cube_contact"], lifted=self.tracker.lifted, carried=self.tracker.carried,
+        )
+
+    def step(self, action):
+        before = self._shaping_state() if self.tracker is not None else None
+        obs, _, terminated, truncated, info = super().step(action)
+        after = self._shaping_state()
+        ticks = info["decision_physics_ticks"]
+        held_in_air = (before.bilateral and not before.supported and after.bilateral and not after.supported
+                       and info["bilateral_physics_ticks"] == info["unsupported_physics_ticks"] == ticks)
+        reward, terms = self.improved_reward.evaluate(
+            before, after, gripper_action=float(action[5]), elapsed_s=ticks * self.model.opt.timestep,
+            held_in_air=held_in_air, base_terms=info["reward_terms"],
+        )
+        info.update(reward_mode=self.improved_mode, reward_terms=terms)
+        return obs, reward, terminated, truncated, info
 
 
 class Sensor36Policy:
@@ -145,9 +221,13 @@ class Sensor36Policy:
     def reset(self):
         self.features.reset()
 
+    def advance_time(self, elapsed_s):
+        if self.features.seen:
+            self.features.since_s += elapsed_s
+
     def predict(self, obs33):
         action, _ = self.model.predict(self.features.update(obs33), deterministic=True)
-        return np.clip(action, -1, 1).astype(np.float32)
+        return normalized_vector(action, ACTION_SIZE, "Action")
 
 
 def _tuples(value):
@@ -174,20 +254,25 @@ class BasicLiftReward:
         return float(sum(kept.values())), kept
 
 
-def make_env(control, calibration, caps=CAPS, reward="shaped"):
+def make_env(control, calibration, caps=CAPS, reward="shaped", *, training_stage=None):
     """reward='shaped': the existing expert reward (milestones, grasp timing, transport shaping).
     reward='basic': the project's basic reward only (TCP-cube and cube-goal distance, time, success, failure).
     reward='basic_lift': 'basic' plus the existing lift bonus and lift height progress terms.
+    reward='improved': bounded approach, grasp, lift, transport and placement shaping.
+    reward='improved_v2': the improved reward with reduced early exploration costs.
     Physics, observation and the success judgement are identical."""
     from .direct_sac import FastTopMaskDetector
     from .reward import PickPlaceReward
 
-    if reward not in ("shaped", "basic", "basic_lift"):
-        raise ValueError("reward must be 'shaped', 'basic' or 'basic_lift'")
+    improved = reward in ("improved", "improved_v2")
+    if not improved and reward not in ("shaped", "basic", "basic_lift"):
+        raise ValueError(f"Unknown Sensor36 reward {reward!r}")
     cal = json.loads(Path(calibration).read_text(encoding="utf-8"))
     cal["transport_shaping"] = True
-    env = Sensor36Env(policy_config_path=control, calibration=cal if reward == "shaped" else None)
-    if reward == "basic":
+    kwargs = dict(policy_config_path=control, calibration=cal if reward == "shaped" else None,
+                  training_stage=training_stage)
+    env = ImprovedSensor36Env(reward_mode=reward, **kwargs) if improved else Sensor36Env(**kwargs)
+    if reward == "basic" or improved:
         env.reward_function = PickPlaceReward(env.controller.config["reward"], "basic")
     elif reward == "basic_lift":
         env.reward_function = BasicLiftReward(env.controller.config["reward"])

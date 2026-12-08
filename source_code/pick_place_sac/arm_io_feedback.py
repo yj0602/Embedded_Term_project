@@ -1,8 +1,11 @@
 """Run the existing Jetson arm driver with transmitted-target feedback."""
 
+import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 import signal
+import time
 
 
 APPLIED_TARGET_TOPIC = "/robot/applied_joint_targets"
@@ -22,6 +25,8 @@ class AppliedTargetBus:
         self.bus = bus
         self.names = tuple(names)
         self.report = None
+        self.last_read_s = None
+        self.write_failed = False
 
     def _emit(self, positions):
         if self.report is not None:
@@ -34,7 +39,17 @@ class AppliedTargetBus:
         ]
 
     def read_positions(self):
-        return self.bus.read_positions()
+        positions = self.bus.read_positions()
+        self.last_read_s = time.monotonic()
+        return positions
+
+    def verify_torque_off(self):
+        packet = self.bus._controller.packet_handler
+        for name in self.names:
+            servo_id = self.bus.config.servo_id[name]
+            value, result, error = packet.read1ByteTxRx(servo_id, STS_TORQUE_ENABLE)
+            if result != 0 or error != 0 or value != 0:
+                raise RuntimeError(f"Could not confirm torque OFF for {name} (servo {servo_id})")
 
     def read_wrist_registers(self):
         servo_id = self.bus.config.servo_id["wrist_roll"]
@@ -66,8 +81,10 @@ class AppliedTargetBus:
         try:
             self.bus.write_positions(positions, speed, acceleration)
         except Exception:
+            self.write_failed = True
             self._emit(None)
             raise
+        self.write_failed = False
         self._emit(self._sent_positions(positions))
 
     def enable_torque_at_current_pose(self, speed, acceleration):
@@ -77,6 +94,7 @@ class AppliedTargetBus:
             self._emit(None)
             raise
         self._emit(self._sent_positions(positions))
+        self.write_failed = False
         return positions
 
     def disable_torque(self):
@@ -90,6 +108,13 @@ class AppliedTargetBus:
 
 
 def main(args=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--diagnostic", action="store_true", help="Use the guarded one-shot diagnostic topics")
+    parser.add_argument("--diagnostic-control", type=Path, help="Control YAML shared with the diagnostic client")
+    options, ros_args = parser.parse_known_args(args)
+    if options.diagnostic_control is not None and not options.diagnostic:
+        parser.error("--diagnostic-control requires --diagnostic")
+
     import rclpy
     from ament_index_python.packages import get_package_share_directory
     from rclpy.executors import ExternalShutdownException
@@ -98,13 +123,28 @@ def main(args=None):
     from week09_mujoco_ros.arm_io import ArmIoNode
     from week09_mujoco_ros.hardware_interface import FeetechBus, load_joint_config
 
-    rclpy.init(args=args)
+    driver_type = ArmIoNode
+    kwargs = {}
+    if options.diagnostic:
+        from .diagnostic_arm import DiagnosticArmMixin
+        from .diagnostic_protocol import DEFAULT_CONTROL, Profile, SPEED_RAD_S
+
+        class DiagnosticArmIo(DiagnosticArmMixin, ArmIoNode):
+            pass
+
+        driver_type = DiagnosticArmIo
+        kwargs["profile"] = Profile.load(options.diagnostic_control or DEFAULT_CONTROL)
+    rclpy.init(args=ros_args)
     bus = node = None
     try:
         share = Path(get_package_share_directory("week09_mujoco_ros"))
         config = load_joint_config(str(share / "config" / "joints.yaml"))
+        if options.diagnostic:
+            config = replace(config, max_vel_rad_s={
+                name: min(speed, SPEED_RAD_S) for name, speed in config.max_vel_rad_s.items()
+            })
         bus = AppliedTargetBus(FeetechBus(config), config.joint_names)
-        node = ArmIoNode(bus, config)
+        node = driver_type(bus, config, **kwargs)
         publisher = node.create_publisher(JointState, APPLIED_TARGET_TOPIC, 10)
 
         def publish(positions):

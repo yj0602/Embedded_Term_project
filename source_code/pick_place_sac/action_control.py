@@ -1,26 +1,15 @@
 """Task-independent continuous action mapping for the six position actuators."""
 
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import yaml
 
+from .action_mapping import Command, action_steps, map_action, validate_action
 from .env import ROBOT_JOINTS
 
 
 DEFAULT_POLICY_CONFIG = Path(__file__).resolve().parents[1] / "policy_control.yaml"
-
-
-@dataclass(frozen=True)
-class Command:
-    targets_rad: np.ndarray
-    requested_xyz_m: np.ndarray
-    solved_xyz_m: np.ndarray | None
-    ik_residual_m: float
-    accepted: bool
-    motion_scale: float
-    reason: str
 
 
 class ActionController:
@@ -47,13 +36,9 @@ class ActionController:
         self.high = np.minimum.reduce((user_ranges[:, 1], joint_ranges[:, 1], actuator_ranges[:, 1]))
         self.gripper_range = np.asarray(self.config["gripper_target_rad"], dtype=float)
         self.workspace = np.asarray(self.config["tcp_workspace_m"], dtype=float)
-        self.xyz_scale = np.asarray(self.config["xyz_step_m"], dtype=float)
+        self.xyz_scale, self.max_step = action_steps(self.config)
         self.ik = self.config["ik"]
         self.flex = self.config["five_dim"]
-        self.max_step = np.array([
-            *([self.config["arm_step_rad"]] * 3),
-            self.config["flex_step_rad"], self.config["roll_step_rad"], self.config["gripper_step_rad"],
-        ])
         if (
             self.gripper_range.shape != (2,) or self.xyz_scale.shape != (3,)
             or not np.all(np.isfinite([*self.low, *self.high, *self.gripper_range, *self.xyz_scale]))
@@ -75,18 +60,10 @@ class ActionController:
 
     def scale_for_period(self, period_s):
         """Use the same rate caps in SI units for each experimental action period."""
-        reference = self.config.get("timing", {}).get("rate_reference_period_s")
-        if reference is not None:
-            if not np.isfinite(reference) or reference <= 0:
-                raise ValueError("rate_reference_period_s must be positive")
-            self.xyz_scale *= period_s / reference
-            self.max_step *= period_s / reference
+        self.xyz_scale, self.max_step = action_steps(self.config, period_s)
 
     def validate(self, action):
-        action = np.asarray(action, dtype=np.float64)
-        if action.shape != (self.action_dim,) or not np.isfinite(action).all() or np.any(np.abs(action) > 1):
-            raise ValueError(f"Expected {self.action_dim} finite action values in [-1, 1]")
-        return action
+        return validate_action(action, self.action_dim)
 
     def solve_pose(self, xyz, roll, flex=None, *, prior=None, limit_step=True):
         """Find a robot pose for a TCP command, optionally fixing the flex joint."""
@@ -118,33 +95,11 @@ class ActionController:
             return None, min_residual, None
         return best[1:]
 
-    def apply(self, action):
+    def apply(self, action) -> Command:
         action = self.validate(action)
         data = self.robot.data
         prior = data.ctrl[self.actuators].copy()
-        measured_xyz = self.robot.eef_position()
-        requested_xyz = measured_xyz + action[:3] * self.xyz_scale
-        bounded = np.clip(requested_xyz, self.workspace[:, 0], self.workspace[:, 1])
-        wrist_delta = action[3] * self.max_step[4]
-        flex_delta = action[4] * self.max_step[3] if self.action_dim == 6 else None
-        # The gripper receives its requested target even when the arm IK is rejected.
-        grip = float(np.interp(action[-1], (-1, 1), self.gripper_range))
-        grip = np.clip(grip, prior[-1] - self.max_step[-1], prior[-1] + self.max_step[-1])
-        grip = np.clip(grip, self.low[-1], self.high[-1])
-        targets = prior.copy()
-        targets[-1] = grip
-        min_residual = float("inf")
-        for scale in self.ik["backtrack"]:
-            xyz = np.clip(measured_xyz + scale * (bounded - measured_xyz), self.workspace[:, 0], self.workspace[:, 1])
-            roll = np.clip(prior[4] + scale * wrist_delta, self.low[4], self.high[4])
-            flex = None if flex_delta is None else np.clip(prior[3] + scale * flex_delta, self.low[3], self.high[3])
-            pose, residual, _ = self.solve_pose(xyz, roll, flex, prior=prior)
-            min_residual = min(min_residual, residual)
-            if pose is not None:
-                targets[:5] = pose
-                data.ctrl[self.actuators] = targets
-                limited = scale < 1 or np.any(requested_xyz != bounded) or roll != prior[4] + scale * wrist_delta
-                limited |= flex is not None and flex != prior[3] + scale * flex_delta
-                return Command(targets, requested_xyz, xyz, residual, True, scale, "limited" if limited else "")
-        data.ctrl[self.actuators] = targets
-        return Command(targets, requested_xyz, None, min_residual, False, 0.0, "ik_rejected")
+        command = map_action(action, self.robot.eef_position(), prior, (self.low, self.high), self.workspace,
+                             self.xyz_scale, self.max_step, self.gripper_range, self.ik["backtrack"], self.solve_pose)
+        data.ctrl[self.actuators] = command.targets_rad
+        return command

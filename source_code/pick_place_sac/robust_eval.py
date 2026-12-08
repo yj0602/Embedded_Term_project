@@ -15,6 +15,7 @@ import time
 import numpy as np
 import yaml
 
+from .action_mapping import rate_limited_targets
 from .expert_robust import MILESTONES
 from .observation import CubeDetection
 from .policy_adapter import PolicyAdapter, file_sha256, make_paired_env
@@ -65,16 +66,6 @@ class PerturbedDetector:
         xy = np.asarray(detection.plane_xy_m) + self.noise_rng.normal(0, self.xy_sigma_m, 2)
         yaw = detection.yaw_rad + self.noise_rng.normal(0, self.yaw_sigma_rad)
         return CubeDetection(xy, float(yaw), detection.captured_at_s)
-
-
-def rate_limited_targets(prior, requested, step, *, uniform=False):
-    """Limit target increments after IK. Infinite per-axis bounds leave those axes alone."""
-    delta = np.asarray(requested) - np.asarray(prior)
-    if uniform:
-        active = np.abs(delta) > 0
-        fraction = np.min(np.asarray(step)[active] / np.abs(delta[active]), initial=1.0)
-        return prior + fraction * delta
-    return np.clip(requested, prior - step, prior + step)
 
 
 def limit_rates(env, limits):

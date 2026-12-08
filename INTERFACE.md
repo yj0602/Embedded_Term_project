@@ -4,9 +4,13 @@
 
 SAC 아카이브 식별자는 `pick-place-obs33-action6-v1`이다. 정책 로딩, 정규화된 Observation과 Action의 정확한 범위, 기록 센서 프레임 JSON 및 하드웨어 출력 없는 명령 미리보기는 [SAC_ROBOT_DRY_RUN.md](SAC_ROBOT_DRY_RUN.md)에 정리했다.
 
+Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targets`, `/pickplace/cube`를 받아 40 ms마다 추론한다. TCP는 같은 관절 샘플에서 FK로 계산한다. 선택 출력 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 진단 메시지다. 실행과 기록 재생은 [정책 연동 문서](POLICY_INTEGRATION.md#ros-2-후보-출력과-기록-재생)를 따른다.
+
+하드웨어 진단 모드의 1회 관절 목표는 `/robot/diagnostic_joint_targets`의 `sensor_msgs/msg/JointState`로 보낸다. 명령은 여섯 관절의 절대 각도(rad)다. `/robot/diagnostic_heartbeat`의 `std_msgs/msg/Header`와 `/robot/diagnostic_status`의 `std_msgs/msg/String`은 통신 유지와 정지 확인에 사용한다. Jetson의 `arm_io_feedback --diagnostic`이 이 인터페이스를 연다.
+
 A의 학습 실험도 같은 배열 계약을 사용한다. 동봉된 기존 Dry-run 아카이브와 기본 환경은 기존 제어 프로필을 사용한다. 새 실험 아카이브는 함께 저장된 `policy_control.yaml`과 `run.json`의 실제 유효 증분·주기·지연을 사용한다. 새 아카이브의 Dry-run 및 평가는 설정 해시를 대조한다. C의 실측 주기와 지연은 아직 입력되지 않았다. [실험용 설정과 검증](RL_TRAINING.md)
 
-C의 `real_robot_dry_run`은 기존 프로필의 스텝당 증분으로 명령을 계산한다. 새 A 아카이브의 시간 비례 증분은 A의 `pick_place_sac.dry_run`에서 검증했다. 새 A ZIP을 C의 재생 경로에서 쓰려면 먼저 양쪽에 실제 유효 증분과 주기가 동일하게 들어가는지 합의하고 확인한다.
+C의 `real_robot_dry_run`과 MuJoCo는 원본 YAML에서 제어 주기별 유효 증분을 계산한다. `timing.rate_reference_period_s`가 없는 기존 프로필은 YAML의 스텝당 증분을 그대로 사용한다.
 
 아래 스키마, 값, 상태명은 팀 검토용 제안이다. 과제의 좌표 범위와 성공·시간 기준은 [PROJECT_DESIGN.md](PROJECT_DESIGN.md)의 공통 조건을 따른다. [7조 계획서](<docs/7조_텀프로젝트_계획서 (1).pdf>) p. 1에 있는 `/joint_states`, `/target_pose`, `/gripper_open` 이름을 출발점으로 삼는다. 메시지 타입, 반영 주기와 제어 파라미터는 합의 후 동결한다.
 

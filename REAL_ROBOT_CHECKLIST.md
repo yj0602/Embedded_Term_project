@@ -42,3 +42,78 @@
 - [중앙 전체 동작 MP4](source_code/outputs/pick_place/full_diagnostics/central.mp4)와 [중앙 해제 Top](source_code/outputs/pick_place/full_diagnostics/central-release-top_view.png). 같은 폴더의 `central-approach`, `central-grasp`, `central-lift`, `central-carry`, `central-lower`, `central-release` 접두사에 두 카메라 PNG가 있다.
 - [배치별 결과](source_code/outputs/pick_place/full_diagnostics/summary.csv), [빈 손 경로](source_code/outputs/pick_place/full_diagnostics/empty-path.csv), [목표 IK](source_code/outputs/pick_place/full_diagnostics/goal-ik.csv), [중앙 운반·유지 트레이스](source_code/outputs/pick_place/full_diagnostics/central-placement.csv), [개폐 간격](source_code/outputs/pick_place/grasp_diagnostics/gripper_sweep.csv).
 - [진단 CLI](source_code/pick_place_sac/diagnose_place.py)와 [성공 판정 코드](source_code/pick_place_sac/success.py). 실물 제어기에는 승인한 보정값과 인터페이스만 전달한다.
+
+## 6. 정책 없는 ROS 2 단일 Action 진단
+
+`pick_place_sac.robot_action_diagnostic`는 SAC 모델을 로드하지 않고 40 ms Action 변환을 검증한다. `--action` 순서는 `[ΔX, ΔY, ΔZ, Δroll, Δflex, 그리퍼 절대 목표]`이며 각 성분은 `[-1, 1]`이다. `--xyz`는 손목과 그리퍼를 유지하고, `--wrist-roll`, `--wrist-flex`, `--gripper open|close`는 선택한 관절만 바꾼다. XYZ는 IK와 각속도 제한 후 TCP 후보의 실제 방향을 확인한다. 그리퍼 Action `0`은 YAML 범위 중간값이다. 그리퍼를 유지하려면 독립 시험 옵션을 사용한다.
+
+| 인터페이스 | 메시지 | 용도 |
+| --- | --- | --- |
+| `/real/joint_states` | `sensor_msgs/msg/JointState` | 엔코더 측정 위치 |
+| `/robot/applied_joint_targets` | `sensor_msgs/msg/JointState` | 버스로 전송한 목표. 빈 `position`은 이전 목표의 무효 표시 |
+| `/joint_targets` | `sensor_msgs/msg/JointState` | 기존 9주차 드라이버 명령. 진단 모드에서는 입력을 무시함 |
+| `/robot/diagnostic_joint_targets` | `sensor_msgs/msg/JointState` | 승인된 1회 진단 목표. `header.stamp` 필수 |
+| `/robot/diagnostic_heartbeat` | `std_msgs/msg/Header` | PC 통신 생존 신호 |
+| `/robot/diagnostic_status` | `std_msgs/msg/String` | Jetson 동작 상태, 정지 원인, 토크 해제 확인과 설정 해시(JSON) |
+| `/robot/set_torque` | `std_srvs/srv/SetBool` | 시험 담당자의 사전 토크 활성화와 수동 해제 |
+
+관절 순서는 `shoulder_pan`, `shoulder_lift`, `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper`다. `JointState.name`과 `position`에는 여섯 관절명과 절대 각도(rad)를 넣는다. TCP 출력의 단위는 `base_link` 기준 m다.
+
+### 6.1 오프라인 후보 검토
+
+`source_code`에서 다음을 실행한다. 예시 각도는 계산 확인용이다. 실제 시험 후보는 현장 준비 자세를 읽어서 다시 확인한다.
+
+```bash
+python3 -B -m pick_place_sac.robot_action_diagnostic \
+  --joint-rad 0 -0.7671 1.5153 0 0 0.2 --xyz 0 0 0.2
+```
+
+`--xyz 0 0 0.2` 자리에 `--wrist-roll 0.1`, `--wrist-flex -0.1`, `--gripper open`, `--gripper close`, `--action 0 0 0.2 0 0 0`을 각각 넣어 확인할 수 있다. JSON의 `joint_delta_rad`, `start_tcp_xyz_m`, `candidate_tcp_xyz_m`, `hardware_output`을 확인한다.
+
+### 6.2 Jetson 시작과 PC 상태 조회
+
+장비 담당자는 큐브와 공구를 치우고, 그리퍼 개폐 범위와 손목 주변을 비운다. 토크 해제 시 팔이 처져도 작업판·사람에 닿지 않도록 기계적으로 지지하고, 독립적인 비상 정지 수단을 담당자 손에 둔다. 같은 조의 ROS Domain ID와 RMW를 사용하고 PC·Jetson의 시계를 맞춘다. 직렬 포트는 진단 드라이버 하나만 연다.
+
+**Jetson**에서 설치된 9주차 워크스페이스를 적용한 후 프로젝트 `source_code`에서 실행한다. 시작 시 드라이버가 토크를 해제하고 각 서보의 토크 레지스터를 조회한다.
+
+```bash
+source ~/ros2_base/install/setup.bash
+source ~/week9/install/setup.bash
+export ROS_DOMAIN_ID='<조별 ID>' ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+python3 -B -m pick_place_sac.arm_io_feedback --diagnostic
+```
+
+**PC/WSL**에서 다음을 확인한다. 두 장비에서 같은 제어 YAML을 사용한다. 다른 프로필을 쓰려면 Jetson은 `--diagnostic-control`, PC는 `--control`에 같은 파일을 지정한다.
+
+```bash
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID='<조별 ID>' ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+ros2 node list --no-daemon
+ros2 topic echo --once /real/joint_states sensor_msgs/msg/JointState
+ros2 topic info /robot/diagnostic_joint_targets --verbose
+ros2 topic echo --once /robot/diagnostic_status std_msgs/msg/String
+# 프로젝트 source_code에서, 상태만 읽어 후보 계산
+python3 -B -m pick_place_sac.robot_action_diagnostic --live --xyz 0 0 0.2
+```
+
+진단 상태 `disarmed`, 여섯 관절명과 유한한 측정값, 진단 목표의 유일한 수신자 `arm_io`를 확인한다. 정지 상태에서 적용 목표가 없으면 Dry-run은 측정 위치를 기준값으로 사용하고 `measured_preview`로 표기한다. 토크를 켜기 전에 후보의 방향과 TCP 이동량을 확인한다.
+
+### 6.3 담당자 승인 후 저속 빈손 1회 시험
+
+처음에는 여유가 확인된 방향의 작은 이동으로 시작한다. 아래 명령은 현장에서 상태 조회와 사전 점검을 마친 담당자가 한 회씩 실행한다.
+
+1. **Jetson의 별도 터미널**에서 같은 ROS 환경을 적용하고 `/robot/set_torque`에 `true`를 요청한다. 성공 응답과 진단 상태 `armed`를 확인한다. 드라이버는 현재 자세를 목표로 기록한 뒤 토크를 켠다.
+   ```bash
+   ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: true}'
+   ```
+2. **PC의 `source_code`**에서 앞서 확인한 후보를 `--execute`로 한 번 승인한다. 예시는 그리퍼·손목을 유지한 작은 +Z 요청이다.
+   ```bash
+   python3 -B -m pick_place_sac.robot_action_diagnostic --live --xyz 0 0 0.2 --execute
+   ```
+3. 출력에서 `settled`, `torque_off_confirmed: true`, 측정 각도와 전송 목표의 차를 확인한다. 다음 손목 또는 그리퍼 시험은 새 Dry-run과 별도의 토크 활성화를 거친다. 예상 방향과 다르거나 `stop_unconfirmed`가 나오면 독립 정지 수단으로 정지하고, 통신과 자세를 확인한다. 통신이 복구된 후 Jetson에서 토크 해제 재요청과 상태 조회를 수행할 수 있다.
+   ```bash
+   ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: false}'
+   ros2 topic echo --once /robot/diagnostic_status std_msgs/msg/String
+   ```
+
+진단 목표는 관절별 최대 `0.008 rad`, 드라이버의 명령 보간은 최대 `0.10 rad/s`다. 실제 모터 속도는 실측한다. Jetson 로컬 타이머는 관절 읽기 `200 ms`, heartbeat `250 ms`, 목표 `750 ms`, 활성화 대기 `20 s`의 한계를 적용한다. PC는 목표 도달 또는 오류 뒤 heartbeat를 중지한다. Jetson은 남은 목표를 삭제하고 버스에 토크 해제를 요청한 뒤, 여섯 서보의 토크 해제 레지스터를 모두 확인한다. PC 통신이 단절되어도 Jetson 소프트웨어가 동작 중이면 이 절차는 계속된다. Jetson 전원·프로세스 장애, 직렬 버스 고장, 기계적 처짐은 현장의 독립 정지 수단과 지지가 필요하다. 실제 장비에서 watchdog 시간과 정지 거동을 확인한 후 사용한다.

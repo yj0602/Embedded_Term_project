@@ -5,6 +5,8 @@ import math
 
 import numpy as np
 
+from .action_mapping import action_steps, map_action, rate_limited_targets, validate_action
+
 
 # Ordered base_link-to-gripper transforms from week7 kinematics.py.
 LINK_ORIGINS = (
@@ -33,8 +35,7 @@ def transform_xyz_rpy(xyz, rpy):
 FIXED_TRANSFORMS = tuple(transform_xyz_rpy(xyz, rpy) for xyz, rpy in LINK_ORIGINS)
 
 
-def tcp_kinematics(joints):
-    """Return TCP position, approach axis and the XYZ Jacobian for the first three joints."""
+def _tcp_kinematics(joints):
     transform = np.eye(4)
     axes, origins = [], []
     for index, fixed in enumerate(FIXED_TRANSFORMS):
@@ -46,10 +47,22 @@ def tcp_kinematics(joints):
             transform = transform @ transform_xyz_rpy((0.0, 0.0, 0.0), (0.0, 0.0, joints[index]))
     xyz = transform[:3, 3]
     jacobian = np.cross(axes, xyz - np.asarray(origins)).T
-    return xyz, transform[:3, 0], jacobian
+    return xyz, transform[:3, :3], jacobian
 
 
-def solve_position(xyz, seed, low, high, settings):
+def tcp_kinematics(joints):
+    """Return TCP position, the course FK x-axis and the XYZ Jacobian."""
+    xyz, rotation, jacobian = _tcp_kinematics(joints)
+    return xyz, rotation[:, 0], jacobian
+
+
+def tcp_pose(joints):
+    """Return the TCP position and the course FK orientation in base_link."""
+    xyz, rotation, _ = _tcp_kinematics(joints)
+    return xyz, rotation
+
+
+def solve_position(xyz, seed, low, high, settings, *, max_delta=None):
     joints = np.clip(seed, low, high)
     damping = settings["damping"] ** 2 * np.eye(3)
     for _ in range(settings["iterations"]):
@@ -58,6 +71,8 @@ def solve_position(xyz, seed, low, high, settings):
         if np.linalg.norm(error) <= settings["solver_tolerance_m"]:
             break
         delta = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + damping, error)
+        if max_delta is not None:
+            delta = np.clip(delta, -max_delta, max_delta)
         next_joints = np.clip(joints[:3] + delta, low[:3], high[:3])
         if np.max(np.abs(next_joints - joints[:3])) < 1e-10:
             break
@@ -76,57 +91,45 @@ class TargetPreview:
     reason: str
 
 
-def preview_target(action, measured_xyz, previous_target, limits, config, period_s):
-    """Apply the 6D contract and intersect increments with the driver speed limits."""
-    a = np.asarray(action, dtype=float)
-    if a.shape != (6,) or not np.isfinite(a).all() or np.any(np.abs(a) > 1):
-        raise ValueError("Action must contain six finite values in [-1, 1]")
+def preview_target(action, measured_xyz, previous_target, limits, config, period_s, *, uniform_rate_limit=False):
+    """Apply the simulation's 6D mapping and the driver-rate cap after IK."""
+    action = validate_action(action, 6)
+    measured_xyz = np.asarray(measured_xyz, dtype=float)
+    previous_target = np.asarray(previous_target, dtype=float)
+    if (measured_xyz.shape != (3,) or previous_target.shape != (6,)
+            or not np.isfinite(measured_xyz).all() or not np.isfinite(previous_target).all()):
+        raise ValueError("Expected finite TCP and previous target vectors of lengths 3 and 6")
     low, high = limits
-    workspace = np.asarray(config["tcp_workspace_m"])
+    workspace = np.asarray(config["tcp_workspace_m"], dtype=float)
     workspace_low, workspace_high = workspace.T
-    requested = measured_xyz + a[:3] * config["xyz_step_m"]
+    xyz_step, joint_step = action_steps(config, period_s)
+    requested = measured_xyz + action[:3] * xyz_step
     if np.any(measured_xyz < workspace_low) or np.any(measured_xyz > workspace_high):
-        return TargetPreview(None, requested, None, None, 0.0, "tcp_outside_workspace")
+        return TargetPreview(None, requested, None, None, 0., "tcp_outside_workspace")
     if np.any(previous_target < low) or np.any(previous_target > high):
-        return TargetPreview(None, requested, None, None, 0.0, "previous_target_outside_joint_limits")
+        return TargetPreview(None, requested, None, None, 0., "previous_target_outside_joint_limits")
 
-    policy_step = np.array([
-        *([config["arm_step_rad"]] * 3),
-        config["flex_step_rad"], config["roll_step_rad"], config["gripper_step_rad"],
-    ])
-    step = np.minimum(policy_step, DRIVER_SPEED_LIMITS_RAD_S * period_s)
-    joint_low = np.maximum(low, previous_target - step)
-    joint_high = np.minimum(high, previous_target + step)
-    bounded = np.clip(requested, workspace_low, workspace_high)
-    grip_request = np.interp(a[5], [-1, 1], config["gripper_target_rad"])
-    grip = np.clip(grip_request, joint_low[5], joint_high[5])
-    wrist_request = np.array([a[4] * config["flex_step_rad"], a[3] * config["roll_step_rad"]])
-    residuals = []
+    joint_low = np.maximum(low, previous_target - joint_step)
+    joint_high = np.minimum(high, previous_target + joint_step)
+    ik = config["ik"]
 
-    for scale in config["ik"]["backtrack"]:
-        xyz = measured_xyz + scale * (bounded - measured_xyz)
-        raw_wrist = previous_target[3:5] + scale * wrist_request
-        seed = previous_target.copy()
-        seed[3:5] = np.clip(raw_wrist, joint_low[3:5], joint_high[3:5])
-        seed[5] = grip
-        ik_low, ik_high = joint_low.copy(), joint_high.copy()
-        ik_low[3:5] = ik_high[3:5] = seed[3:5]
-        target, solved, residual = solve_position(xyz, seed, ik_low, ik_high, config["ik"])
-        residuals.append(residual)
-        if residual > config["ik"]["accepted_residual_m"]:
-            continue
-        if np.any(solved < workspace_low) or np.any(solved > workspace_high):
-            continue
-        limited = (
-            scale < 1 or np.any(requested != bounded)
-            or np.any(raw_wrist != seed[3:5]) or grip_request != grip
-            or np.any(np.isclose(target[:3], joint_low[:3], rtol=0, atol=1e-8))
-            or np.any(np.isclose(target[:3], joint_high[:3], rtol=0, atol=1e-8))
-        )
-        return TargetPreview(target, requested, solved, residual, scale, "limited" if limited else "")
+    def solve_pose(xyz, roll, flex, *, prior):
+        if not (joint_low[3] <= flex <= joint_high[3] and joint_low[4] <= roll <= joint_high[4]):
+            return None, float("inf"), None
+        seed = np.r_[prior[:3], flex, roll, prior[-1]]
+        target, _, residual = solve_position(xyz, seed, joint_low, joint_high, ik, max_delta=.12)
+        pose = target[:5] if residual <= ik["accepted_residual_m"] else None
+        return pose, residual, None
 
-    reason = (
-        "solved_tcp_outside_workspace"
-        if min(residuals) <= config["ik"]["accepted_residual_m"] else "ik_rejected"
-    )
-    return TargetPreview(None, requested, None, min(residuals), 0.0, reason)
+    command = map_action(action, measured_xyz, previous_target, limits, workspace, xyz_step, joint_step,
+                         config["gripper_target_rad"], ik["backtrack"], solve_pose)
+    residual = command.ik_residual_m if np.isfinite(command.ik_residual_m) else None
+    if not command.accepted:
+        return TargetPreview(None, requested, None, residual, 0., command.reason)
+    targets = rate_limited_targets(previous_target, command.targets_rad, DRIVER_SPEED_LIMITS_RAD_S * period_s,
+                                   uniform=uniform_rate_limit)
+    solved = tcp_kinematics(targets)[0]
+    if np.any(solved < workspace_low) or np.any(solved > workspace_high):
+        return TargetPreview(None, requested, None, residual, command.motion_scale, "solved_tcp_outside_workspace")
+    reason = "limited" if np.any(targets != command.targets_rad) else command.reason
+    return TargetPreview(targets, requested, solved, residual, command.motion_scale, reason)

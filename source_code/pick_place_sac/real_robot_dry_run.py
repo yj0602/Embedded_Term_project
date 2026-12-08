@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-from .inference import CONTRACT, SACInference
+from .inference import ACTION_SIZE, CONTRACT, SACInference, normalized_vector
 from .observation import CubeDetection, PolicyObservation
 from .real_robot_feedback import NS_PER_SECOND, aligned_feedback, positive_ns, read_jsonl, vector
 from .real_robot_ik import preview_target, tcp_kinematics
@@ -141,22 +141,33 @@ class RobotDryRun:
             time_s=frame.time_s, q=frame.position, qvel=frame.velocity, command=prior,
             tcp_xyz=frame.tcp_xyz_m, approach_axis=approach, detector=self.vision,
         )
+        result.update(observation=obs.tolist(), vision_valid=bool(obs[30]))
         start = time.perf_counter()
-        action = self.policy.predict(obs)
+        try:
+            action = self.policy.predict(obs)
+            action = normalized_vector(action, ACTION_SIZE, "Action")
+        except (TypeError, ValueError) as exc:
+            return {**result, "reasons": ["invalid_policy_action"], "error": str(exc),
+                    "inference_ms": (time.perf_counter() - start) * 1000}
+        except RuntimeError as exc:
+            return {**result, "reasons": ["policy_inference_error"], "error": str(exc),
+                    "inference_ms": (time.perf_counter() - start) * 1000}
         after_inference = time.perf_counter()
-        candidate = preview_target(
-            action, frame.tcp_xyz_m, prior, self.limits, self.config, self.preview_period_s
-        )
+        result.update(action=action.tolist(), inference_ms=(after_inference - start) * 1000)
+        try:
+            candidate = preview_target(action, frame.tcp_xyz_m, prior, self.limits, self.config, self.preview_period_s)
+        except np.linalg.LinAlgError as exc:
+            return {**result, "reasons": ["ik_solver_error"], "error": str(exc),
+                    "ik_ms": (time.perf_counter() - after_inference) * 1000}
         ik_ms = (time.perf_counter() - after_inference) * 1000
         result.update(
             status="candidate" if candidate.targets_rad is not None else "blocked",
             reasons=[candidate.reason] if candidate.reason else [],
-            observation=obs.tolist(), vision_valid=bool(obs[30]), action=action.tolist(),
             requested_tcp_xyz_m=candidate.requested_tcp_xyz_m.tolist(),
             solved_tcp_xyz_m=None if candidate.solved_tcp_xyz_m is None else candidate.solved_tcp_xyz_m.tolist(),
             joint_target_rad=None if candidate.targets_rad is None else dict(zip(JOINT_NAMES, candidate.targets_rad.tolist())),
             ik_residual_m=candidate.residual_m, motion_scale=candidate.motion_scale,
-            inference_ms=(after_inference - start) * 1000, ik_ms=ik_ms,
+            ik_ms=ik_ms,
         )
         return result
 

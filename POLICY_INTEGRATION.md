@@ -58,6 +58,31 @@ action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 
 행동의 순서와 의미는 기존 6차원 계약과 같다. 관절 목표는 IK로 계산한다. 정책의 최종 행동에 규칙 기반 보정이나 FSM은 개입하지 않는다.
 
+## ROS 2 후보 출력과 기록 재생
+
+정책 없이 Action을 직접 넣는 실물 진단은 `pick_place_sac.robot_action_diagnostic`에서 진행한다. 진단 전용 Jetson 드라이버가 `/robot/diagnostic_joint_targets`의 1회 목표를 처리한다. 앞뒤 상태 확인과 승인 절차는 [실물 진단 절차](REAL_ROBOT_CHECKLIST.md#6-정책-없는-ros-2-단일-action-진단)에 있다.
+
+`pick_place_sac.ros_policy_candidate`는 40 ms Sensor36 정책 묶음을 사용한다. `/real/joint_states`와 `/robot/applied_joint_targets`는 `sensor_msgs/msg/JointState`, `/pickplace/cube`는 `std_msgs/msg/String`이다. 관절 위치와 같은 샘플에서 `base_link` TCP를 계산한다. `--publish-candidates`로 선택하는 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 후보 토픽이다. 기본 출력은 표준 출력의 JSONL이다.
+
+MuJoCo와 미리보기는 원본 YAML의 `timing.rate_reference_period_s`로 주기별 증분을 계산한다. 25 ms 프로필의 증분에는 40 ms에서 `1.6`을 곱한다. 기준 주기 키가 없는 이전 프로필은 기존 주기당 값을 사용한다. 양쪽 모두 작업공간·관절 한계 내에서 IK와 백트래킹을 계산하고, Sensor36의 드라이버 각속도 제한을 IK 이후 적용한다. 실물 후보 경로에서는 속도 제한 후 TCP 작업공간 검사까지 통과한 6관절 목표만 출력한다. IK 거부 시 시뮬레이션은 기존 그리퍼 반응을 유지하고 ROS 후보 출력은 그 주기를 차단한다. YAML 해시 검증은 LF/CRLF 변환을 허용하며 정책 ZIP 해시는 바이트 단위로 비교한다.
+
+다음 명령은 `source_code`에서 실행한다. 실물 후보 모드는 실습 ROS 2 환경을 source한 터미널과 `rclpy`를 불러올 수 있는 정책 Python 환경이 필요하다. 정지한 준비 자세에서 프로세스를 시작하면 정책 센서 기억을 한 번 초기화한다. `<...>`는 실제 파일이나 경로로 바꾼다.
+
+```bash
+python3 -B -m pick_place_sac.ros_policy_candidate live \
+  --bundle <40ms-sensor36-bundle> --duration 10 > live_candidates.jsonl
+
+python3 -B -m pick_place_sac.ros_policy_candidate replay \
+  --bundle <40ms-sensor36-bundle> --feedback feedback.jsonl \
+  --vision vision.jsonl > replay_candidates.jsonl
+```
+
+화면에 후보를 구독할 경우 `live`에 `--publish-candidates`를 추가하고 `ros2 topic echo /pickplace/policy_candidate std_msgs/msg/String`으로 확인한다. 적용 목표 피드백이 없는 정지 센서 점검에서는 `--assume-stationary-hold`를 선택할 수 있다. 이때 이전 목표 입력의 출처는 `assumed_stationary_hold`로 기록한다.
+
+- `feedback.jsonl`은 `pick_place_sac.record_robot_feedback`의 형식을 사용한다. `vision.jsonl`은 `/pickplace/cube` JSON을 한 줄에 하나씩 넣으며, 수신 시각 `received_ros_ns`가 있으면 이를 사용한다. 이 필드가 없으면 재생에서 촬영 시각을 수신 시각으로 가정한다. `/ee_pose` 기록은 기존 비교용으로 보존하고 후보 노드는 같은 관절 샘플에서 TCP를 계산한다.
+- 각 후보 줄에 실제 타이머 간격, 관절·큐브 데이터 나이와 전송 지연, 추론·IK 시간, 차단 사유를 기록한다. 관절 상태는 200 ms, 적용 목표는 250 ms를 기준으로 확인한다. 무효·오래된 카메라 결과는 학습 때 사용한 검출 유효성·경과 시간 입력으로 반영한다. ROS 시계가 역행하면 프로세스를 다시 시작해 시간과 관측 상태를 초기화한다.
+- 현장에서는 PC·Jetson 시계와 QoS, 40 ms 타이머 지터, 관절 갱신·속도 차분 품질, 적용 목표 피드백, 실측 FK와 작업공간, 속도·그리퍼 한계를 확인한다. 현재 추론 시간과 후보 생성 검증은 로컬·기록 재생 결과다.
+
 ## Dry-run 절차 (명령 미발행)
 
 ```powershell

@@ -7,7 +7,7 @@ Both formats share the external contract ``pick-place-obs33-action6-v1``:
   12-frame internal history, so ``reset()`` must be called at the start of every trial
   and ``predict`` exactly once per 40 ms control period.
 
-``PolicyRobotDryRun`` reuses part C's ``RobotDryRun`` (unchanged) for recorded robot
+``PolicyRobotDryRun`` reuses part C's ``RobotDryRun`` for recorded robot
 feedback. It never publishes a command.
 """
 
@@ -37,6 +37,13 @@ SIM_FROM_POSE = np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
 
 def file_sha256(path):
     return sha256(Path(path).read_bytes()).hexdigest()
+
+
+def control_hash_matches(path, expected):
+    """Accept the same control file across Git's LF and CRLF checkouts."""
+    raw = Path(path).read_bytes()
+    lf = raw.replace(b"\r\n", b"\n")
+    return any(sha256(data).hexdigest() == expected for data in (raw, lf, lf.replace(b"\n", b"\r\n")))
 
 
 def quaternion_matrix(xyzw):
@@ -93,9 +100,13 @@ class PolicyAdapter:
 
     def predict(self, obs33):
         obs = normalized_vector(obs33, OBSERVATION_SIZE, "Observation")
-        action = self._policy.predict(obs)
         self.calls += 1
-        return normalized_vector(np.clip(action, -1, 1), ACTION_SIZE, "Action")
+        action = self._policy.predict(obs)
+        return normalized_vector(action, ACTION_SIZE, "Action")
+
+    def advance_sensor_time(self, elapsed_s):
+        if self.kind == "sensor36":
+            self._policy.advance_time(elapsed_s)
 
     def describe(self):
         return dict(path=str(self.path), sha256=self.sha256, kind=self.kind, contract=self.contract,
@@ -168,8 +179,9 @@ class PolicyRobotDryRun(RobotDryRun):
         workspace = np.asarray(self.config["tcp_workspace_m"], dtype=float)
         if (
             run.get("contract") != CONTRACT or low is None or high is None or np.any(low >= high)
-            or workspace.shape != (3, 2) or np.any(workspace[:, 0] >= workspace[:, 1])
-            or run.get("control_sha256") != file_sha256(bundle_dir / "policy_control.yaml")
+            or workspace.shape != (3, 2) or not np.isfinite(workspace).all()
+            or np.any(workspace[:, 0] >= workspace[:, 1])
+            or not control_hash_matches(bundle_dir / "policy_control.yaml", run.get("control_sha256"))
         ):
             raise ValueError("Invalid policy bundle")
         if approach not in ("policy", "pose_x"):
