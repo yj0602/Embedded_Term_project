@@ -6,7 +6,9 @@ B(Vision)와 C(실물 제어)가 A의 최종 후보 정책을 호출할 때 맞�
 
 | 폴더 | 내용 | 시뮬레이션 개발 30회 |
 | --- | --- | --- |
-| [`source_code/policies/sensor36_wide_sac`](source_code/policies/sensor36_wide_sac) | **최종 후보 (12/9 저녁).** 같은 데이터로 actor를 256×3으로 넓힌 BC → BC 정규화 SAC 30,000전이 (SHA-256 `3edbe892…`). 중앙 3/3 | 30/29/29/26/18/16/**14** (36030–36059: **15**, 36060–36089: **13**) |
+| [`source_code/policies/sensor36_v11g_sac`](source_code/policies/sensor36_v11g_sac) | **최종 후보 (12/10).** 잡는 높이 11 mm 교사(v11g) 시연 → 256×3 BC → DAgger 1회 → BC → BC 정규화 SAC 25,000전이 (SHA-256 `230880a9…`). 중앙 3/3, 행동 잡음 0.02 19/30 | 30/30/30/30/29/28/**23** (36030–36059: **19**, 36060–36089: **19**) |
+| [`source_code/policies/sensor36_widedag_sac`](source_code/policies/sensor36_widedag_sac) | 직전 후보 (12/9 밤). wide_sac에서 DAgger 1회 더 → 256×3 BC → BC 정규화 SAC 25,000전이 (SHA-256 `d73c78b2…`). 중앙 3/3 | 30/28/28/28/25/20/**20** (36030–36059: **16**, 36060–36089: **18**) |
+| [`source_code/policies/sensor36_wide_sac`](source_code/policies/sensor36_wide_sac) | 직전 후보 (12/9 저녁). 같은 데이터로 actor를 256×3으로 넓힌 BC → BC 정규화 SAC 30,000전이 (SHA-256 `3edbe892…`). 중앙 3/3 | 30/29/29/26/18/16/**14** (36030–36059: **15**, 36060–36089: **13**) |
 | [`source_code/policies/sensor36_dagger_sac`](source_code/policies/sensor36_dagger_sac) | 직전 후보 (12/9 낮). 참조 제어기 시연 BC → DAgger → BC 정규화 SAC 30,000전이 (SHA-256 `ec82adc3…`). 중앙 3/3 | 30/29/29/16/12/12/**4** (36030–36059: **5**) |
 | [`source_code/policies/sensor36_final`](source_code/policies/sensor36_final) | 이전 후보 (12/5). BC + BC 정규화 SAC 10,000전이 (SHA-256 `e91fa58e…`). 중앙 1/3 | 24/17/6/5/3/3/**3** (36030–36059: **2**) |
 | [`source_code/policies/sensor36_bc4000`](source_code/policies/sensor36_bc4000) | 비교 기준. BC만 (SHA-256 `34ec2c7d…`) | 24/14/7/3/2/2/**2** |
@@ -20,7 +22,7 @@ B(Vision)와 C(실물 제어)가 A의 최종 후보 정책을 호출할 때 맞�
 ```python
 from pick_place_sac.policy_adapter import PolicyAdapter
 
-policy = PolicyAdapter("source_code/policies/sensor36_wide_sac/policy.zip")   # kind == "sensor36"
+policy = PolicyAdapter("source_code/policies/sensor36_v11g_sac/policy.zip")   # kind == "sensor36"
 policy.reset()                     # 준비 자세에서 시도를 시작할 때 한 번 (필수)
 action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 ```
@@ -66,14 +68,14 @@ action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 
 ```powershell
 # source_code에서. 시뮬레이션 일치 검사와 C 형식 기록 재생(새 폴더에 저장)
-python -B -m pick_place_sac.policy_adapter check --policy policies/sensor36_wide_sac/policy.zip --names final --control policies/sensor36_wide_sac/policy_control.yaml --calibration policies/sensor36_wide_sac/calibration.json --out outputs/adapter_check_final --seeds 22101 22102 22103 --steps 400
+python -B -m pick_place_sac.policy_adapter check --policy policies/sensor36_v11g_sac/policy.zip --names final --control policies/sensor36_v11g_sac/policy_control.yaml --calibration policies/sensor36_v11g_sac/calibration.json --out outputs/adapter_check_final --seeds 22101 22102 22103 --steps 400
 ```
 
 ```python
 from pick_place_sac.policy_adapter import PolicyRobotDryRun
 from pick_place_sac.real_robot_feedback import aligned_feedback, read_jsonl
 
-runner = PolicyRobotDryRun("source_code/policies/sensor36_wide_sac", period_s=0.04, vision_records=vision_rows)
+runner = PolicyRobotDryRun("source_code/policies/sensor36_v11g_sac", period_s=0.04, vision_records=vision_rows)
 runner.reset()
 for frame in aligned_feedback(read_jsonl(open("feedback.jsonl"))):
     print(runner.preview(frame))      # hardware_output=False, action·IK 후보·차단 사유
