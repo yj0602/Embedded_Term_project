@@ -315,6 +315,35 @@
   - 묶음은 `policy_adapter export`로 만들었다(SHA-256 `ec82adc3…`, `policy_control.yaml`은 sensor36_final과 같은 파일, `calibration.json` 복사). 묶음에서 `--seeds central`을 다시 돌려 3/3 성공을 확인했다. sensor36_final은 그대로 둔다.
   - 한계: 시뮬레이션에서만 검증했다. 이 정책의 SAC는 성능을 올린 것이 아니라 유지했다.
 - **운영 기록.** v9 시연 수집(작업자 4)과 SAC 평가(작업자 4, 작업자당 최대 950 MB)가 겹쳐 MemoryError로 26회에서 멈췄다. bc_v9_seed1·2는 그 26회로 시작했다가 중단된 실행이라 쓰지 않는다. 작업자 3으로 다시 수집한다(bc_v9b_*).
+- **손목 정렬 필요성 확인 (교사만, 학습 없음).** v9 교사에서 정렬만 끈 v9n([teacher_v9n.py](../../source_code/outputs/ref_teacher_20261209/teacher_v9n.py)): 개발 36000–36029 **17/30** (v9 24/30). 정렬은 필요하다. 45°로 놓이면 목표 경계 여유가 ±12.5 mm에서 ±7.8 mm로 줄기 때문이다.
+- **파지 후 DAgger (기각).** 학생 sensor36_dagger_sac, 개발 seed 41400–41549 150회. `lifted` 전에는 β 0.5, 그 뒤는 학생만 행동하고, `lifted` 이후 상태만 v4 교사 라벨로 기록했다(`--trigger lifted --only-after-placed`). 수집 성공 43/150. demos + DAgger 1회차 + 이 데이터로 seed 2·4·5 학습. [스크립트](../../source_code/outputs/ref_teacher_20261209/postgrasp_round.sh)
+  - 32000: 개발 30 성공 0 / 3 / 1, 중앙 성공 0. 잡기 단계부터 30회 중 15–19회로 떨어졌다. 들어 올린 뒤 상태만 더하면 잡기까지 흐트러진다.
+- **기준 데이터 시드 편차 (demos + DAgger 1회차, 같은 설정, seed 4·5·6).** 32000: seed 4 중앙 2/3·개발 **10/30**, seed 5 0/3·3/30 (16000은 5/30), seed 6 3/3·4/30. swa1_seed2(seed 2) 32000은 3/3·8/30이었다. **같은 방법에서 시드만으로 4–10회 차이가 난다.**
+  - base1_seed4 32000 확인: 개발 36030–36059 중앙 2/3·**5/30**, 새 배치 36060–36089 중앙 2/3·**8/30**. 같은 36060 배치에서 sensor36_dagger_sac은 중앙 3/3·5/30. 세 배치 합계 base1_seed4 23/90, sensor36_dagger_sac 14/90. 다만 중앙 3이 두 배치 모두 2/3이라 채택 기준을 못 넘는다. [결과](../../source_code/outputs/ref_teacher_20261209/eval_dagger/base1_seed4_vs_final_dev36060.log)
+  - 다음: base1_seed4 32000에서 SAC 미세조정(demo_weight 1000, sac3_dw1000과 시작 정책만 다름, [sac4_round.sh](../../source_code/outputs/ref_teacher_20261209/sac4_round.sh)). 넓은 actor(256,256,256, seed 2·4·5, [wide_round.sh](../../source_code/outputs/ref_teacher_20261209/wide_round.sh))도 진행 중.
+- **SAC 4 (base1_seed4 32000 시작, demo_weight 1000, seed 41000).** 개발 36000: 20k 중앙 3/3·10/30, 30k 3/3·10/30, 35k 3/3·9/30. SAC가 중앙 2/3을 3/3으로 되돌리고 개발 성공은 유지했다. 다른 배치 확인은 넓은 actor SAC와 함께 한다. [결과](../../source_code/outputs/ref_teacher_20261209/eval_dagger/sac4_base4_dw1000.log)
+- **넓은 actor BC (pi 256,256,256, critic 그대로; demos + DAgger 1회차; seed 2·4·5) — 가장 큰 개선.** `train_bc.py --pi-arch`. 같은 데이터·학습량에서 actor 크기만 바꿨다.
+
+| 체크포인트 | 개발 36000 | 개발 36030 | 개발 36060 | 합계 /90 | 중앙 (세 배치) |
+| --- | --- | --- | --- | --- | --- |
+| **wide1_seed2 32000** | 15 | 15 | 15 | **45 (50%)** | 9/9 |
+| wide1_seed4 64000 | 10 | 13 | 15 | 38 | 9/9 |
+| wide1_seed2 64000 | 10 | 13 | 11 | 34 | 9/9 |
+| wide1_seed5 64000 | 10 | 11 | 4 | 25 | 9/9 |
+| (기존 크기) base1_seed4 32000 | 10 | 5 | 8 | 23 | 6/9 |
+| sensor36_dagger_sac (최종 후보) | 4 | 5 | 5 | 14 | 9/9 |
+
+  - 36000 배치에서 체크포인트 9개 중 골랐지만, 고르지 않은 두 배치에서도 15/30씩 나왔다. 세 시드 모두 64k에서 중앙 3/3·개발 10/30이라 시드 편차도 기존 크기(4–10)보다 작다.
+  - **해석 (가설).** 128×2 actor가 교사의 단계별 행동(정렬·하강·닫기·운반·놓기)을 다 담지 못했다. 앞서 SWA가 효과가 없어 크기를 병목으로 보지 않았는데, 그 판단은 틀렸다.
+  - 다음: wide1_seed2 32000에서 SAC(demo_weight 1000, seed 41000·41001, [wide_sac_round.sh](../../source_code/outputs/ref_teacher_20261209/wide_sac_round.sh)). `train_sac.py`는 시작 정책의 net_arch를 따르게 바꿨다(기본 크기는 이전과 같음). [결과 36030](../../source_code/outputs/ref_teacher_20261209/eval_dagger/wide1_dev36030.log) · [36060](../../source_code/outputs/ref_teacher_20261209/eval_dagger/wide1_dev36060.log)
+- **넓은 actor SAC (wide1_seed2 32000 시작, demo_weight 1000, seed 41000·41001).** 개발 36000, 중앙은 모든 체크포인트 3/3.
+  - s41000: 10k 13, 15k 11, 20k **14**, 25k 7, 30k **14**, 35k 7, 40k 11. s41001: 10k 6, 15k 12, 20k 4, 25k 8, 30k 9, 35k 12, 40k 9.
+  - 5k(15/30)는 시작 정책과 같은 결과다. learning_starts 4000·train_freq 4라 5k까지 갱신이 250회뿐이고 actor_delay 1000에 걸려 actor가 아직 바뀌지 않았다. SAC 정책으로 쓸 수 없다.
+  - **SAC는 성능을 올리지 못했다.** 시작 15/30에서 가장 좋은 체크포인트가 14/30이고, 체크포인트마다 4–14로 흔들린다. [결과](../../source_code/outputs/ref_teacher_20261209/eval_dagger/sacw_dw1000_s41000.log)
+  - **다른 배치 확인 (s41000).** 30k: 36030 15/30, 36060 13/30 → 세 배치 **42/90 (47%)**, 중앙 9/9. 20k: 12, 14 → 40/90, 중앙 9/9. 같은 세 배치에서 sensor36_dagger_sac은 14/90, 시작 BC(wide1_seed2 32000)는 45/90. 30k가 교체 후보다(채택 기준 충족: 세 배치 모두 중앙 3/3, 개발 성공이 최종 후보보다 많음). 교체했다(아래). [36030](../../source_code/outputs/ref_teacher_20261209/eval_dagger/sacw_dev36030.log) · [36060](../../source_code/outputs/ref_teacher_20261209/eval_dagger/sacw_dev36060.log)
+- **최종 후보 교체 (채택): `policies/sensor36_wide_sac` = sacw_dw1000_s41000 30k** (SHA-256 `3edbe892…`, `policy_adapter export`, `policy_control.yaml` 같음, `calibration.json` 복사). 묶음 중앙 3 재실행 3/3(13.2–13.3초). `policy_adapter check` seeds 22101–22103: 재설정·로더·관측 재생 차이 0, 추론 p95 0.96–1.09 ms(직전 묶음 단일 추론 0.31 ms, 새 묶음 0.34 ms). sensor36_dagger_sac은 그대로 둔다.
+  - **행동 잡음 0.02 (개발 36000):** 중앙 3/3/3/3/3/3/1, 개발 30/27/27/26/13/12/**7** (sensor36_dagger_sac 9/30, 중앙 1/3). 결정론 평가는 3배지만 잡음에는 더 약할 수 있다. 실물 구동 오차에 민감할 가능성이 있어 실물에서 확인할 항목이다. [결과](../../source_code/outputs/ref_teacher_20261209/eval_dagger/wide_sac_noise002.json)
+- **이상적 센서 측정 준비 (보류).** 정책 입력의 큐브 값을 매 스텝 시뮬레이터 정답(+1 mm, 1° 잡음)으로 바꾸는 패치([ideal.py](../../source_code/outputs/ideal_sensor_20261209/ideal.py))를 만들고 yaw 규약이 카메라와 같음을 확인했다. TERM_PROJECT.pdf가 시뮬레이션과 실물에 같은 최종 정책·설정을 요구하고, 실물에서는 잡은 뒤 큐브 위치를 얻을 수 없어 보류한다. teacher_v10(v9 + 접촉력 기반 빈 그리퍼 재열기)도 만들었으나 평가 전에 중단했다.
 
 - **가설.** 닫힘 라벨이 일찍 오면(중앙값 17스텝 ≈ 교사의 하강 시간) 하강 도중에 집게가 닫힌다. 그러면 입력의 그리퍼 관절값이 "잡은 상태"가 되고, 학생은 잡은 상태의 xyz(들어 올리기)를 따라 한다. 그래서 바닥까지 내려가지 않는다. hold_release에서 하강이 더 일찍 멈춘 이유는 아직 모른다.
 
