@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .messages import Freshness, make_record
 from .vision import Camera, Detector, DEFAULT_SETTINGS, overlay
+from .homography_camera import HomographyCamera
 
 
 def main():
@@ -24,12 +25,15 @@ def main():
     p.add_argument('--model', help='existing Week 7 checkpoint; omit for HSV fallback')
     p.add_argument('--backend', choices=('auto', 'yolo', 'hsv'))
     p.add_argument('--calibration', required=True)
+    p.add_argument('--experimental-homography', action='store_true')
     p.add_argument('--settings', default=str(DEFAULT_SETTINGS))
     p.add_argument('--device', default='cpu')
     p.add_argument('--max-age-s', type=float, default=.5)
     p.add_argument('--future-tolerance-s', type=float, default=.05)
     a = p.parse_args(remove_ros_args(args=sys.argv)[1:])
-    cam = Camera.load(a.calibration)
+    cam = (HomographyCamera(a.calibration)
+           if a.experimental_homography
+           else Camera.load(a.calibration))
     detector = Detector(a.model, cam, json.loads(Path(a.settings).read_text(encoding='utf-8')), a.device, a.backend)
     print(f'perception backend: {detector.backend}')
 
