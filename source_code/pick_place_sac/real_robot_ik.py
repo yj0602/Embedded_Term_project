@@ -123,11 +123,15 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
     joint_low = np.maximum(low, reference - joint_step)
     joint_high = np.minimum(high, reference + joint_step)
     ik = config["ik"]
+    single_wrist = measured_joints is not None and not np.any(action[:3]) and np.count_nonzero(action[3:5]) == 1
 
     def solve_pose(xyz, roll, flex, *, prior):
         if not (joint_low[3] <= flex <= joint_high[3] and joint_low[4] <= roll <= joint_high[4]):
             return None, float("inf"), None
         seed = np.r_[prior[:3], flex, roll, prior[-1]]
+        if single_wrist:
+            # An isolated wrist action lets the TCP move with the wrist.
+            return seed[:5], float("inf"), None
         target, _, residual = solve_position(xyz, seed, joint_low, joint_high, ik, max_delta=.12)
         pose = target[:5] if residual <= ik["accepted_residual_m"] else None
         return pose, residual, None

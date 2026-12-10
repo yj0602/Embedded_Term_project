@@ -256,7 +256,8 @@ class CandidateLoopTest(unittest.TestCase):
         for use_bundle in (False, True):
             with self.subTest(bundle=use_bundle), TemporaryDirectory() as directory:
                 actions_path = Path(directory) / "actions.json"
-                actions_path.write_text(json.dumps([[0., 0., 0., .1, .05, 0.]]), encoding="utf-8")
+                actions_path.write_text(json.dumps([[0., 0., 0., .1, .05, 0.],
+                                                    [0., 0., 0., 0., .1, 0.]]), encoding="utf-8")
                 applied = Q.copy()
                 applied[3:5] = [.023, .030]
                 arguments = ["--bundle", str(BUNDLE)] if use_bundle else ["--actions", str(actions_path)]
@@ -301,6 +302,8 @@ class CandidateLoopTest(unittest.TestCase):
                 if not use_bundle:
                     np.testing.assert_allclose(rows[0]["applied_rad"][3:5], [.023, .030])
                     np.testing.assert_allclose(rows[0]["goal_rad"][3:5], [.008, .0128])
+                    np.testing.assert_allclose(rows[1]["goal_rad"][:3], Q[:3])
+                    self.assertAlmostEqual(rows[1]["goal_rad"][3], .016)
                 node.create_publisher.assert_not_called()
                 node.create_client.assert_not_called()
 
