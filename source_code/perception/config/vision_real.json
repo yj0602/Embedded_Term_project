@@ -1,0 +1,20 @@
+{
+  "backend": "yolo",
+  "class_name": "cube1",
+  "confidence": 0.45,
+  "hsv_ranges": [
+    [
+      [
+        6,
+        150,
+        140
+      ],
+      [
+        13,
+        255,
+        255
+      ]
+    ]
+  ],
+  "min_area_px": 35
+}
