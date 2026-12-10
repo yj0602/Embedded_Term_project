@@ -51,6 +51,7 @@ class DiagnosticArmMixin:
         self._diag_heartbeat = None
         self._diag_command_at = None
         self._diag_accepted_ticket = None
+        self._diag_accepted_ros_ns = self._diag_ticket_to_accept_ms = None
         self._diag_state, self._diag_reason = "stop_unconfirmed", "startup"
         self._diag_string = String
         topics = (STATUS_TOPIC, TARGET_TOPIC) if policy_control else (STATUS_TOPIC, TARGET_TOPIC, HEARTBEAT_TOPIC)
@@ -132,6 +133,7 @@ class DiagnosticArmMixin:
         self._diag_tickets.clear()
         self._diag_heartbeat = self._diag_command_at = None
         self._diag_accepted_ticket = None
+        self._diag_accepted_ros_ns = self._diag_ticket_to_accept_ms = None
         self._tracking_stamp = None
         self._last_tracking_error = np.zeros(len(JOINT_NAMES))
         self._growth_from = self._last_tracking_error.copy()
@@ -296,6 +298,9 @@ class DiagnosticArmMixin:
             self._diag_tickets.clear()
         self._diag_state = "active"
         super()._on_target(message)
+        if not self._policy_control:
+            self._diag_accepted_ros_ns = self.get_clock().now().nanoseconds
+            self._diag_ticket_to_accept_ms = (time.monotonic() - issued) * 1000.
 
     def _ready_for_target(self):
         return self._diag_state == "armed" or (
@@ -331,6 +336,7 @@ class DiagnosticArmMixin:
         self._diag_status.publish(self._diag_string(data=json.dumps(dict(
             state=self._diag_state, reason=self._diag_reason, stamp_ns=now_ns,
             session=self._diag_session, ticket=ticket, accepted_ticket=self._diag_accepted_ticket,
+            accepted_ros_ns=self._diag_accepted_ros_ns, ticket_to_accept_ms=self._diag_ticket_to_accept_ms,
             action_session=self._diag_action_session, ready_for_target=self._ready_for_target(),
             policy_control=self._policy_control, workspace_entry=self._workspace_entry, applied_rad=applied,
             control_sha256=self._diag_profile.digest,

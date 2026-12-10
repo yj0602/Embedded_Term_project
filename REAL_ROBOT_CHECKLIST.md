@@ -123,6 +123,32 @@ python3 -B -m pick_place_sac.robot_action_diagnostic --live --xyz 0 0 0.2
 
 Jetson 로컬 타이머는 관절 읽기 `200 ms`, heartbeat `250 ms`, 목표 `750 ms`, 활성화 대기 `20 s`의 한계를 적용한다. PC는 목표 도달 또는 오류 뒤 heartbeat를 중지한다. Jetson은 남은 목표를 삭제하고 버스에 토크 해제를 요청한 뒤, 여섯 서보의 토크 해제 레지스터를 모두 확인한다. PC 통신이 단절되어도 Jetson 소프트웨어가 동작 중이면 이 절차는 계속된다. Jetson 전원·프로세스 장애, 직렬 버스 고장, 기계적 처짐은 현장의 독립 정지 수단과 지지가 필요하다. 실제 장비에서 watchdog 시간과 정지 거동을 확인한 후 사용한다.
 
+### 6.4 관절별 틱 응답 측정
+
+6.2절의 Jetson `--diagnostic` 드라이버와 PC ROS 환경을 사용한다. 빈손 상태에서 팔을 지지하고, 토크 해제 후에도 자세를 확인할 수 있도록 한다. 관절별 `±1`틱부터 시작한다. 다른 축은 5틱까지, Wrist Roll은 기존 허용 범위인 20틱까지 단계적으로 올릴 수 있다. 각 증분은 같은 준비 자세에서 방향별 반복으로 확인한다. 새 시도는 직전 `torque_off_confirmed`가 확인된 뒤 담당자가 따로 승인한다.
+
+```bash
+# PC — 여섯 관절의 1틱 후보만 출력
+for joint in shoulder_pan shoulder_lift elbow_flex wrist_flex wrist_roll gripper
+do
+  python3 -B -m pick_place_sac.robot_action_diagnostic --live --joint-ticks "$joint" 1
+done
+
+# Jetson 별도 터미널 — 빈손·자세 확인 및 담당자 승인 후 한 회만 활성화
+ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: true}'
+
+# PC — 승인한 한 관절만 실행하고 새 CSV에 저장
+mkdir -p measurements
+JOINT=elbow_flex
+TICKS=1
+python3 -B -m pick_place_sac.robot_action_diagnostic --live --joint-ticks "$JOINT" "$TICKS" \
+  --csv "measurements/${JOINT}_${TICKS}_$(date +%Y%m%d_%H%M%S).csv" --execute
+```
+
+CSV의 `sample`에는 실측과 해당 시점까지 Jetson이 전송한 목표, 차이, 틱 변화, 표본 간 속도가 들어간다. `summary`에서 방향에 맞는 1틱 움직임을 관측했는지(`responded`), 첫 도달과 동일 목표에 연속 세 표본이 들어온 정착 시각, 관측 피크 속도와 추종 오차를 확인한다. 도달과 정착은 Jetson 수락 시점부터 세며, 750ms 안에 관측하지 못한 값은 비워 둔다. 20Hz 피드백은 약 50ms 간격의 관측값이다. 반복해서 반응한 가장 작은 요청을 보고하고, 허용 범위에서 반응을 보지 못한 경우 그 범위만 기록한다.
+
+`publish_to_ack_ms`는 PC가 받은 수락 응답까지의 시간이다. `publish_to_accept_upper_ms`는 기존 티켓과 양쪽 단조 시간의 경과로 구한 편도 상한이다. `publish_to_motion_sample_upper_ms`는 그 상한에 Jetson의 첫 움직임 관측까지의 시간을 더한 값이다. 정확한 편도 값에는 검증된 시계 동기화가 필요하며 양쪽 ROS 원시 시각을 함께 보관한다. 이 시험은 기존 진단 속도 상한 `0.10 rad/s`에서 작은 증분의 응답을 측정한다. 실물 SAC의 팔 상한 `0.35 rad/s`에서의 지속 속도는 별도 연속 구간에서 확인한다.
+
 ## 7. 직접 Action 연속 실행
 
 PC의 `actions.json`에 실행 순서대로 Action을 넣는다. 배열은 기존 `[ΔX, ΔY, ΔZ, Δroll, Δflex, gripper_target]` 순서의 정규화된 6D Action이다. 특정 축만 시험할 때는 `xyz`, `roll`, `flex`, `gripper` 중 하나를 지정한다. 단독 Wrist Roll에는 `{"roll_rad": 0.016}`처럼 기존 단독 한계 내 rad 증분도 사용할 수 있다.

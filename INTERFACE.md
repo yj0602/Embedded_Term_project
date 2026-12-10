@@ -14,6 +14,8 @@ Jetson의 `--diagnostic --action-session`은 같은 토픽으로 한 세션에 �
 
 정책 실행은 토큰에 연결된 `applied_rad`를 시작과 실행에 모두 사용한다. 별도 heartbeat는 단발·순차 진단에서 사용한다. `/robot/applied_joint_targets`는 기록·후보 및 Dry-run용으로 계속 제공한다.
 
+단발 진단 상태의 `accepted_ros_ns`와 `ticket_to_accept_ms`는 Jetson의 명령 수락 기록이다. 절대 시각 동기화 없이 PC와 Jetson 사이의 전달 지연 상한을 계산하는 데 사용한다.
+
 XYZ 스트림에서 팔 관절의 실제 속도는 Week9 보간으로 제한한다. PC와 Jetson은 실측 기준의 목표 선행량을 제한한다. 스트림의 `requested_tcp_xyz_m`, `goal_tcp_xyz_m`, `tcp_xyz_m`은 각각 요청, PC 제한 후 후보, 실측 관절 FK의 TCP를 나타낸다. `applied_tcp_xyz_m`은 마지막 전송 관절 목표의 FK다.
 
 `--diagnostic --action-session --workspace-entry`는 작업공간 진입용 진단 모드다. 같은 토픽과 토큰을 사용하며 상태의 `workspace_entry`로 양쪽 모드를 확인한다. 정책 실행 전에 작업자가 빈손 경로를 확인하고 별도 회차로 실행한다.

@@ -42,6 +42,19 @@ def cube(stamp):
 
 
 class ActionParityTest(unittest.TestCase):
+    def test_stream_x_with_a_lagging_wrist_keeps_the_requested_tcp_direction(self):
+        loop = CandidateLoop(BUNDLE)
+        q = np.array([.114614115, -.856017867, 1.385250915, .322589516, -.012695751, .2])
+        applied = q.copy()
+        applied[3] += .03
+        xyz = tcp_kinematics(q)[0]
+        candidate = preview_target([.5, 0, 0, 0, 0, -.414876], xyz, applied, loop.runner.limits,
+                                   loop.runner.config, .04, measured_joints=q)
+        self.assertIsNotNone(candidate.targets_rad, candidate.reason)
+        self.assertAlmostEqual(candidate.requested_tcp_xyz_m[0] - xyz[0], .0064)
+        self.assertEqual(candidate.motion_scale, .5)
+        self.assertGreater(candidate.solved_tcp_xyz_m[0], xyz[0])
+
     def test_period_scaling_is_idempotent_and_legacy_increments_stay_absolute(self):
         with closing(make_env(BUNDLE / "policy_control.yaml", BUNDLE / "calibration.json", reward="basic")) as env:
             ctl = env.controller

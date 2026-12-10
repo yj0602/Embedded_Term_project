@@ -1,5 +1,7 @@
+import csv
 import json
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 import runpy
 import sys
@@ -17,7 +19,9 @@ from pick_place_sac.diagnostic_protocol import (
     Profile, target_errors, validate_goal,
 )
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
-from pick_place_sac.robot_action_diagnostic import Feedback, RosDiagnostic, plan_action, run_once, run_sequence
+from pick_place_sac.robot_action_diagnostic import (
+    ENCODER_TICK_RAD, Feedback, RosDiagnostic, plan_action, run_once, run_sequence, write_measurement_csv,
+)
 from pick_place_sac.ros_policy_candidate import run_stream
 from pick_place_sac.real_robot_ik import ARM_TARGET_LEAD_RAD, tcp_pose
 
@@ -234,6 +238,28 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         self.assertEqual(result["status"], "dry_run")
         self.assertFalse(result["hardware_output"])
         self.assertEqual(transport.commands, 0)
+
+    def test_joint_tick_csv_distinguishes_motion_from_a_small_untracked_goal(self):
+        for index, name in enumerate(JOINT_NAMES):
+            plan = plan_action("joint_ticks", (name, 1), Q, Q, self.profile)
+            delta = np.asarray(plan["joint_target_rad"]) - Q
+            np.testing.assert_allclose(delta, np.eye(6)[index] * ENCODER_TICK_RAD)
+        values = "elbow_flex", 1
+        plan = plan_action("joint_ticks", values, Q, Q, self.profile)
+        plan.update(status="settled", publish_monotonic_s=100., accepted_ros_ns=1_000_000_000,
+                    publish_to_accept_upper_ms=20.)
+        goal = plan["joint_target_rad"]
+        for moved in (False, True):
+            joint = [Feedback(990_000_000, 99.99, Q)]
+            joint += [Feedback(1_000_000_000 + i * 50_000_000, 100. + i * .05, goal if moved else Q)
+                      for i in (1, 2, 3)]
+            write = [Feedback(1_020_000_000, 100.02, goal)]
+            output = StringIO()
+            write_measurement_csv(output, values, plan, {JOINT_TOPIC: joint, APPLIED_TARGET_TOPIC: write})
+            summary = list(csv.DictReader(StringIO(output.getvalue())))[-1]
+            self.assertEqual(summary["responded"], str(moved))
+            self.assertEqual(summary["settled_ms"], "150.0" if moved else "")
+            self.assertEqual(summary["publish_to_motion_sample_upper_ms"], "70.0" if moved else "")
 
     def test_policy_execution_uses_status_and_one_measured_joint_stream(self):
         node = Mock()

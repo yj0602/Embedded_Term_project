@@ -1,6 +1,7 @@
 """Preview or execute bounded diagnostic Actions without loading a policy."""
 
 import argparse
+import csv
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -20,6 +21,7 @@ from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPI
 
 DISCOVERY_TIMEOUT_S = 8.
 STOP_CONFIRM_S = 1.
+ENCODER_TICK_RAD = 2. * np.pi / 4096  # Week9 STS3215 configuration
 
 
 def plan_action(kind, values, measured, prior, profile):
@@ -47,6 +49,17 @@ def plan_action(kind, values, measured, prior, profile):
                     joint_delta_rad=(goal - prior).tolist(), start_tcp_xyz_m=xyz.tolist(),
                     requested_tcp_xyz_m=clipped.tolist(), candidate_tcp_xyz_m=tcp.tolist())
     validate_goal(prior, measured, prior, profile)
+    if kind == "joint_ticks":
+        name, ticks = values
+        axis = JOINT_NAMES.index(name)
+        limit = WRIST_ROLL_STEP_MAX_RAD if axis == WRIST_ROLL_INDEX else STEP_RAD
+        if not 0 < abs(ticks) <= int(limit / ENCODER_TICK_RAD):
+            raise ValueError(f"{name} requires a nonzero step within ±{int(limit / ENCODER_TICK_RAD)} ticks")
+        goal = prior.copy()
+        goal[axis] += ticks * ENCODER_TICK_RAD
+        validate_goal(goal, measured, prior, profile)
+        return dict(test=kind, joint=name, requested_ticks=ticks, measured_rad=measured.tolist(),
+                    prior_rad=prior.tolist(), joint_target_rad=goal.tolist())
     gripper_range = profile.control["gripper_target_rad"]
     step_limit = STEP_RAD
     action = np.zeros(6)
@@ -124,7 +137,7 @@ def joint_velocity(position, velocity, stamp, previous, previous_stamp):
 
 
 class RosDiagnostic:
-    def __init__(self, node, spin_once, execute, *, policy_control=False):
+    def __init__(self, node, spin_once, execute, *, policy_control=False, record_samples=False):
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Header, String
@@ -134,6 +147,7 @@ class RosDiagnostic:
         self.policy_control = policy_control
         self.joint_type, self.header_type = JointState, Header
         self.latest = {}
+        self.samples = {JOINT_TOPIC: [], APPLIED_TARGET_TOPIC: []} if record_samples else None
         sensors = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
         node.create_subscription(JointState, JOINT_TOPIC, lambda msg: self.receive_joint(msg, JOINT_TOPIC), sensors)
         if not (policy_control and execute):
@@ -176,6 +190,8 @@ class RosDiagnostic:
                 velocity, source = joint_velocity(value, velocity, stamp, None if saved is None else saved.value,
                                                   None if saved is None else saved.stamp)
             self.latest[topic] = Feedback(stamp, time.monotonic(), value, received_ns, velocity, source)
+            if self.samples is not None and topic in self.samples:
+                self.samples[topic].append(self.latest[topic])
 
     def read(self, topic):
         sample = self.latest.get(topic)
@@ -249,22 +265,34 @@ def await_stop(io, session, clock):
     return False, "jetson_stop_status_unavailable"
 
 
-def track_target(io, goal, ticket, sent_at, session, clock, result, *, action_session=False):
+def track_target(io, goal, ticket, sent_at, session, clock, result, *, action_session=False, ticket_arrival=None):
     until = sent_at + COMMAND_TIMEOUT_S
     heartbeat_at = sent_at
     heartbeat_ticket = None
+    settled = None
     while clock() < until:
         io.spin()
         now = clock()
         if now >= until:
             break
         joint, applied, status = [io.read(topic) for topic in (JOINT_TOPIC, APPLIED_TARGET_TOPIC, STATUS_TOPIC)]
+        if (ticket_arrival is not None and status is not None and status.value.get("session") == session
+                and status.value.get("state") == "disarmed" and status.value.get("reason") == "command_timeout"):
+            break
         if joint is None or applied is None or status is None:
             raise ValueError("feedback_or_communication_lost")
         if (status.value.get("state") not in ("armed", "active")
                 or status.value.get("session") != session):
             raise ValueError("guarded_driver_unavailable_or_stopped")
         acknowledged = status.value.get("accepted_ticket") == ticket
+        if acknowledged and ticket_arrival is not None and "publish_to_ack_ms" not in result:
+            observed_ms = (status.arrival - sent_at) * 1000.
+            ticket_ms = status.value.get("ticket_to_accept_ms")
+            bound_ms = None if ticket_ms is None else ticket_ms - (sent_at - ticket_arrival) * 1000.
+            result.update(accepted_ros_ns=status.value.get("accepted_ros_ns"),
+                          publish_to_ack_ms=observed_ms,
+                          publish_to_accept_upper_ms=min(observed_ms, bound_ms)
+                          if bound_ms is not None and bound_ms >= 0. else observed_ms)
         next_ticket = status.value.get("ticket")
         if acknowledged and min(joint.arrival, applied.arrival) > sent_at:
             write_error, tracking_error = target_errors(goal, joint.value, applied.value)
@@ -279,15 +307,19 @@ def track_target(io, goal, ticket, sent_at, session, clock, result, *, action_se
                 status.value.get("ready_for_target") is True and next_ticket and next_ticket != heartbeat_ticket
             )
             if ready and np.max(write_error) <= ACK_TOL_RAD and np.max(tracking_error) <= TRACK_TOL_RAD:
-                return joint, applied, status.value
+                settled = joint, applied, status.value
+                if ticket_arrival is None:
+                    return settled
         if now >= heartbeat_at and acknowledged and next_ticket and next_ticket != heartbeat_ticket:
             io.heartbeat(next_ticket)
             heartbeat_ticket = next_ticket
             heartbeat_at = now + HEARTBEAT_PERIOD_S
+    if settled is not None:
+        return settled
     raise ValueError("command_timeout_without_settled_feedback")
 
 
-def run_once(io, kind, values, profile, *, execute=False, clock=time.monotonic):
+def run_once(io, kind, values, profile, *, execute=False, clock=time.monotonic, measure=False):
     result = dict(mode="diagnostic", status="blocked", hardware_output=False)
     session = None
     try:
@@ -302,11 +334,18 @@ def run_once(io, kind, values, profile, *, execute=False, clock=time.monotonic):
         goal = np.asarray(result["joint_target_rad"])
         if np.max(np.abs(goal - result["prior_rad"])) < 1e-9:
             raise ValueError("zero_displacement")
+        status = io.read(STATUS_TOPIC) if measure else None
+        if measure and status is None:
+            raise ValueError("driver_status_timeout")
+        ticket_arrival = status.arrival if status is not None else None
         sent_at = clock()
+        if measure:
+            result["publish_monotonic_s"] = sent_at
+            result["publish_pc_ros_ns"] = io.node.get_clock().now().nanoseconds
         result["hardware_output"] = True
         ticket = state["ticket"]
         io.send_target(goal.tolist(), ticket)
-        joint, _, _ = track_target(io, goal, ticket, sent_at, session, clock, result)
+        joint, _, _ = track_target(io, goal, ticket, sent_at, session, clock, result, ticket_arrival=ticket_arrival)
         result["measured_after_rad"] = joint.value
         result["status"] = "settled"
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
@@ -320,6 +359,74 @@ def run_once(io, kind, values, profile, *, execute=False, clock=time.monotonic):
             if not confirmed:
                 result["status"] = "stop_unconfirmed"
     return result
+
+
+def write_measurement_csv(output, values, result, samples):
+    name, ticks = values
+    axis = JOINT_NAMES.index(name)
+    sent_at = result.get("publish_monotonic_s")
+    accepted_ns = result.get("accepted_ros_ns")
+    summary = dict(joint=name, requested_ticks=ticks, status=result["status"],
+                   reason=result.get("reason"), torque_off_confirmed=result.get("torque_off_confirmed"),
+                   publish_pc_ros_ns=result.get("publish_pc_ros_ns"), accepted_jetson_ros_ns=accepted_ns,
+                   publish_to_ack_ms=result.get("publish_to_ack_ms"),
+                   publish_to_accept_upper_ms=result.get("publish_to_accept_upper_ms"),
+                   responded=None, accept_to_motion_sample_ms=None,
+                   publish_to_motion_sample_upper_ms=None, first_target_ms=None, settled_ms=None,
+                   peak_speed_rad_s=None, peak_tracking_error_rad=None, sent_target_ticks=None)
+    trace = []
+    if sent_at is not None:
+        summary["responded"] = False
+        baseline = result["measured_rad"][axis]
+        goal = result["joint_target_rad"][axis]
+        writes = iter(samples[APPLIED_TARGET_TOPIC])
+        next_write, applied = next(writes, None), None
+        previous = None
+        at_goal_count = 0
+        for sample in samples[JOINT_TOPIC]:
+            if sample.value is None:
+                continue
+            if sample.arrival < sent_at or (accepted_ns is not None and sample.stamp < accepted_ns):
+                previous = sample
+                continue
+            while next_write is not None and next_write.stamp <= sample.stamp:
+                applied, next_write = next_write, next(writes, None)
+            if applied is None or applied.value is None or sample.stamp - applied.stamp > FEEDBACK_TIMEOUT_S * 1e9:
+                continue
+            angle, command = sample.value[axis], applied.value[axis]
+            displacement = round((angle - baseline) / ENCODER_TICK_RAD)
+            tracking = command - angle
+            elapsed_ms = None if accepted_ns is None else (sample.stamp - accepted_ns) / 1e6
+            speed = None if previous is None else (angle - previous.value[axis]) * 1e9 / (sample.stamp - previous.stamp)
+            previous = sample
+            if not summary["responded"] and displacement * ticks > 0:
+                summary["responded"] = True
+                summary["accept_to_motion_sample_ms"] = elapsed_ms
+                upper_ms = summary["publish_to_accept_upper_ms"]
+                if upper_ms is not None and elapsed_ms is not None:
+                    summary["publish_to_motion_sample_upper_ms"] = upper_ms + elapsed_ms
+            if speed is not None:
+                summary["peak_speed_rad_s"] = max(abs(speed), summary["peak_speed_rad_s"] or 0.)
+            summary["peak_tracking_error_rad"] = max(abs(tracking), summary["peak_tracking_error_rad"] or 0.)
+            goal_written = round((goal - command) / ENCODER_TICK_RAD) == 0
+            if goal_written:
+                summary["sent_target_ticks"] = round((command - result["prior_rad"][axis]) / ENCODER_TICK_RAD)
+            at_goal = summary["responded"] and goal_written and round(tracking / ENCODER_TICK_RAD) == 0
+            at_goal_count = at_goal_count + 1 if at_goal else 0
+            if at_goal and summary["first_target_ms"] is None:
+                summary["first_target_ms"] = elapsed_ms
+            if at_goal_count == 3 and summary["settled_ms"] is None:
+                summary["settled_ms"] = elapsed_ms
+            trace.append(dict(event="sample", jetson_sample_ns=sample.stamp, accept_to_sample_ms=elapsed_ms,
+                              measured_rad=angle, applied_rad=command, goal_rad=goal, delta_ticks=displacement,
+                              tracking_error_rad=tracking, measured_speed_rad_s=speed))
+    fields = ["event", *summary, "jetson_sample_ns", "accept_to_sample_ms", "measured_rad", "applied_rad",
+              "goal_rad", "delta_ticks", "tracking_error_rad", "measured_speed_rad_s"]
+    writer = csv.DictWriter(output, fields)
+    writer.writeheader()
+    for row in trace:
+        writer.writerow(dict(joint=name, requested_ticks=ticks, **row))
+    writer.writerow(dict(event="summary", **summary))
 
 
 def print_step(row):
@@ -407,7 +514,7 @@ def preview_sequence(actions, measured, prior, profile):
     return dict(status="dry_run", hardware_output=False, previews=len(actions), pose_advanced=False)
 
 
-def run_live(args, kind, values, profile):
+def run_live(args, kind, values, profile, measurement_csv=None):
     import rclpy
     from rclpy.executors import ExternalShutdownException
 
@@ -415,7 +522,7 @@ def run_live(args, kind, values, profile):
     node = None
     try:
         node = rclpy.create_node("term_robot_action_diagnostic")
-        io = RosDiagnostic(node, rclpy.spin_once, args.execute)
+        io = RosDiagnostic(node, rclpy.spin_once, args.execute, record_samples=measurement_csv is not None)
         if kind == "workspace_entry" and args.execute:
             def next_entry(joint, _prior):
                 tcp = validate_pose(joint, profile, entry_x_min=ENTRY_X_MIN_M)
@@ -428,7 +535,10 @@ def run_live(args, kind, values, profile):
                 return run_sequence(io, lambda _joint, _prior: next(actions, None), profile)
             joint, applied, _ = wait_snapshot(io, False, profile, time.monotonic)
             return preview_sequence(values, joint.value, joint.value if applied is None else applied.value, profile)
-        return run_once(io, kind, values, profile, execute=args.execute)
+        result = run_once(io, kind, values, profile, execute=args.execute, measure=measurement_csv is not None)
+        if measurement_csv is not None:
+            write_measurement_csv(measurement_csv, values, result, io.samples)
+        return result
     except (KeyboardInterrupt, ExternalShutdownException):
         return dict(mode="diagnostic", status="interrupted", hardware_output="unconfirmed" if args.execute else False)
     finally:
@@ -445,6 +555,7 @@ def main():
     source.add_argument("--joint-rad", type=float, nargs=6, metavar="RAD", help="Offline measured pose in team joint order")
     source.add_argument("--live", action="store_true", help="Use fresh ROS 2 joint feedback")
     parser.add_argument("--execute", action="store_true", help="Approve movement on the guarded Jetson driver")
+    parser.add_argument("--csv", type=Path, help="New CSV file for a live joint tick measurement")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--action", type=float, nargs=6, metavar="A", help="Normalized XYZ, roll, flex, gripper target")
     action.add_argument("--action-sequence", type=Path, help="JSON list of actions for one guarded session")
@@ -454,19 +565,31 @@ def main():
                         help=f"Request only Wrist Roll displacement in radians, up to ±{WRIST_ROLL_STEP_MAX_RAD}")
     action.add_argument("--wrist-flex", dest="flex", type=float, metavar="A", help="Move only the wrist-flex joint")
     action.add_argument("--gripper", choices=("open", "close"), help="Take a small step toward the selected gripper limit")
+    action.add_argument("--joint-ticks", nargs=2, metavar=("JOINT", "TICKS"),
+                        help="Move one joint by signed encoder ticks within the diagnostic step limit")
     action.add_argument("--workspace-entry", action="store_const", const=True,
                         help="Move inward from just below the workspace X minimum, with wrist and gripper held")
     args = parser.parse_args()
     if args.execute and not args.live:
         parser.error("--execute requires --live and the guarded Jetson driver")
+    if args.csv is not None and not (args.live and args.joint_ticks):
+        parser.error("--csv requires --live --joint-ticks")
     kind, values = next((name, getattr(args, name)) for name in
-                        ("action", "action_sequence", "xyz", "roll", "roll_rad", "flex", "gripper", "workspace_entry")
+                        ("action", "action_sequence", "xyz", "roll", "roll_rad", "flex", "gripper", "workspace_entry",
+                         "joint_ticks")
                         if getattr(args, name) is not None)
     try:
         profile = Profile.load(args.control)
         if kind == "action_sequence":
             values = load_sequence(values)
-        if args.live:
+        if kind == "joint_ticks":
+            values = values[0], int(values[1])
+            if values[0] not in JOINT_NAMES:
+                raise ValueError(f"Unknown joint: {values[0]}")
+        if args.csv is not None:
+            with args.csv.open("x", encoding="utf-8", newline="") as measurement_csv:
+                result = run_live(args, kind, values, profile, measurement_csv)
+        elif args.live:
             result = run_live(args, kind, values, profile)
         elif kind == "action_sequence":
             result = preview_sequence(values, args.joint_rad, args.joint_rad, profile)

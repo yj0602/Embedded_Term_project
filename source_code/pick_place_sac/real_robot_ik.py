@@ -126,8 +126,23 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
     joint_high = np.minimum(high, reference + joint_step)
     ik = config["ik"]
     single_wrist = measured_joints is not None and not np.any(action[:3]) and np.count_nonzero(action[3:5]) == 1
+    guard_x = measured_joints is not None and action[0] != 0. and not np.any(action[1:5])
+    x_direction_rejected = False
+    step = np.minimum(joint_step, DRIVER_SPEED_LIMITS_RAD_S * period_s)
+
+    def limit_targets(target):
+        limited = rate_limited_targets(previous_target, target, step, uniform=uniform_rate_limit)
+        if measured_joints is not None and np.any(action[:3]):
+            # Preserve the coupled IK direction. Week9 limits the actual speed of this move.
+            limited[:3] = rate_limited_targets(reference[:3], target[:3],
+                                               np.minimum(joint_step[:3], ARM_TARGET_LEAD_RAD), uniform=True)
+        return limited
 
     def solve_pose(xyz, roll, flex, *, prior):
+        nonlocal x_direction_rejected
+        if guard_x:
+            # Solve with the wrist pose that the command's speed limit can actually reach.
+            flex, roll = rate_limited_targets(previous_target[3:5], [flex, roll], step[3:5])
         if not (joint_low[3] <= flex <= joint_high[3] and joint_low[4] <= roll <= joint_high[4]):
             return None, float("inf"), None
         seed = np.r_[prior[:3], flex, roll, prior[-1]]
@@ -136,19 +151,21 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
             return seed[:5], float("inf"), None
         target, _, residual = solve_position(xyz, seed, joint_low, joint_high, ik, max_delta=.12)
         pose = target[:5] if residual <= ik["accepted_residual_m"] else None
+        if guard_x and pose is not None:
+            limited = limit_targets(target)
+            if (tcp_kinematics(limited)[0][0] - measured_xyz[0]) * action[0] <= 0.:
+                # Let the existing IK backtracking try a smaller Cartesian request.
+                x_direction_rejected = True
+                return None, residual, None
         return pose, residual, None
 
     command = map_action(action, measured_xyz, reference, limits, workspace, xyz_step, joint_step,
                          config["gripper_target_rad"], ik["backtrack"], solve_pose)
     residual = command.ik_residual_m if np.isfinite(command.ik_residual_m) else None
     if not command.accepted:
-        return TargetPreview(None, requested, None, residual, 0., command.reason)
-    step = np.minimum(joint_step, DRIVER_SPEED_LIMITS_RAD_S * period_s)
-    targets = rate_limited_targets(previous_target, command.targets_rad, step, uniform=uniform_rate_limit)
-    if measured_joints is not None and np.any(action[:3]):
-        # Preserve the coupled IK direction. Week9 limits the actual speed of this move.
-        targets[:3] = rate_limited_targets(reference[:3], command.targets_rad[:3],
-                                           np.minimum(joint_step[:3], ARM_TARGET_LEAD_RAD), uniform=True)
+        reason = "x_direction_not_preserved" if x_direction_rejected else command.reason
+        return TargetPreview(None, requested, None, residual, 0., reason)
+    targets = limit_targets(command.targets_rad)
     solved = tcp_kinematics(targets)[0]
     if np.any(solved < workspace_low) or np.any(solved > workspace_high):
         return TargetPreview(None, requested, None, residual, command.motion_scale, "solved_tcp_outside_workspace")
