@@ -257,7 +257,8 @@ class CandidateLoopTest(unittest.TestCase):
             with self.subTest(bundle=use_bundle), TemporaryDirectory() as directory:
                 actions_path = Path(directory) / "actions.json"
                 actions_path.write_text(json.dumps([[0., 0., 0., .1, .05, 0.],
-                                                    [0., 0., 0., 0., .1, 0.]]), encoding="utf-8")
+                                                    [0., 0., 0., 0., .1, 0.],
+                                                    [.1, 0., 0., 0., 0., 0.]]), encoding="utf-8")
                 applied = Q.copy()
                 applied[3:5] = [.023, .030]
                 arguments = ["--bundle", str(BUNDLE)] if use_bundle else ["--actions", str(actions_path)]
@@ -304,6 +305,9 @@ class CandidateLoopTest(unittest.TestCase):
                     np.testing.assert_allclose(rows[0]["goal_rad"][3:5], [.008, .0128])
                     np.testing.assert_allclose(rows[1]["goal_rad"][:3], Q[:3])
                     self.assertAlmostEqual(rows[1]["goal_rad"][3], .016)
+                    self.assertEqual(rows[2]["action"][:3], [.1, 0., 0.])
+                    self.assertTrue(np.all(np.abs(rows[2]["goal_rad"][:3] - Q[:3])
+                                           <= DRIVER_SPEED_LIMITS_RAD_S[:3] * .04 + 1e-10))
                 node.create_publisher.assert_not_called()
                 node.create_client.assert_not_called()
 

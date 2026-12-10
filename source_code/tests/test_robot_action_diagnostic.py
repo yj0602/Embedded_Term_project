@@ -530,7 +530,7 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         self.assertGreater(target_errors(raw, measured, sent)[1][4], TRACK_TOL_RAD)
 
     def test_policy_stream_with_week09_ramp_quantization_and_watchdog(self):
-        for fault in (None, "frozen", "communication_loss", "sensor_loss", "expired_ticket"):
+        for fault in (None, "slow_xyz", "frozen_xyz", "frozen", "communication_loss", "sensor_loss", "expired_ticket"):
             with self.subTest(fault=fault):
                 self.clock.seconds = 100.
                 config, quantize, course = self.week09_fixture()
@@ -540,7 +540,8 @@ class RobotActionDiagnosticTests(unittest.TestCase):
                 driver = FakeGuardedDriver(bus, config, profile=self.profile, policy_control=True)
                 driver._last_write_time = self.clock.monotonic()
                 driver._on_set_torque(SimpleNamespace(data=True), SimpleNamespace())
-                start = np.asarray(quantize(Q))
+                xyz_trial = fault in ("slow_xyz", "frozen_xyz")
+                start = np.asarray(quantize([0., -.97467, 1.65880, 0., 0., .2] if xyz_trial else Q))
                 driver._measured = start.copy()
                 driver._commanded = start.copy()
                 writes, received, measurements, status, rows, sent_at = [], [], [], [], [], []
@@ -564,11 +565,14 @@ class RobotActionDiagnosticTests(unittest.TestCase):
                             next_read += 1. / config.publish_hz
                             if fault != "sensor_loss" or not writes:
                                 bus.last_read_s = event
-                                if writes and bus.enabled and fault != "frozen":
-                                    # A servo sample follows the transmitted goal with a two-tick residual.
+                                if writes and bus.enabled and fault not in ("frozen", "frozen_xyz"):
                                     target = np.asarray(quantize(writes[-1][0]))
                                     tick = 2 * np.pi / config.ticks_per_rev
-                                    servo = target - np.clip(target - servo, -2 * tick, 2 * tick)
+                                    if fault == "slow_xyz":
+                                        servo += np.clip(target - servo, -tick, tick)
+                                    else:
+                                        # Follow the target with a two-tick residual.
+                                        servo = target - np.clip(target - servo, -2 * tick, 2 * tick)
                                 driver._measured = np.asarray(quantize(servo))
                                 measurements.append(Feedback(self.clock.now().nanoseconds, event, driver._measured))
                         if next_control == event:
@@ -603,7 +607,8 @@ class RobotActionDiagnosticTests(unittest.TestCase):
                     [0, 0, .1, 0, 0, hold], [0, 0, 0, .3, 0, hold],
                     [0, 0, 0, 0, -.2, hold], [0, 0, 0, 0, 0, 1.], [0, 0, 0, 0, 0, -1.],
                 ]
-                actions = iter(direct if fault is None else [[0, 0, 0, 1., 0, hold]] * 40)
+                repeated = [.1, 0, 0, 0, 0, hold] if xyz_trial else [0, 0, 0, 1., 0, hold]
+                actions = iter(direct if fault is None else [repeated] * 40)
                 with patch.object(FakeCourseArm, "_control_step", course._control_step), patch.object(
                     FakeCourseArm, "_on_target", course._on_target
                 ):
@@ -621,6 +626,17 @@ class RobotActionDiagnosticTests(unittest.TestCase):
                     self.assertTrue(np.all(np.abs(np.diff([start, *(q for q, _, _ in writes)], axis=0))
                                            <= max_steps + 1e-10))
                     self.assertFalse(bus.enabled)
+                elif fault == "slow_xyz":
+                    self.assertEqual(result["reason"], "completed", result)
+                    self.assertEqual(result["commands_sent"], 40)
+                    self.assertGreater(rows[-2]["tcp_xyz_m"][0], rows[0]["tcp_xyz_m"][0])
+                    self.assertTrue(result["torque_off_confirmed"])
+                    for row in rows[:-1]:
+                        error = np.abs(np.asarray(row["goal_rad"][:3]) - row["measured_rad"][:3])
+                        self.assertTrue(np.all(error <= .35 * .04 + 1e-10), row)
+                elif fault == "frozen_xyz":
+                    self.assertEqual(result["reason"], "policy_tracking_error_persistent", result)
+                    self.assertTrue(result["torque_off_confirmed"])
                 elif fault == "frozen":
                     self.assertEqual(result["reason"], "policy_tracking_error_growing")
                     self.assertTrue(result["torque_off_confirmed"])

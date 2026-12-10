@@ -141,9 +141,13 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
     residual = command.ik_residual_m if np.isfinite(command.ik_residual_m) else None
     if not command.accepted:
         return TargetPreview(None, requested, None, residual, 0., command.reason)
-    targets = rate_limited_targets(previous_target, command.targets_rad,
-                                   np.minimum(joint_step, DRIVER_SPEED_LIMITS_RAD_S * period_s),
-                                   uniform=uniform_rate_limit)
+    step = np.minimum(joint_step, DRIVER_SPEED_LIMITS_RAD_S * period_s)
+    desired = command.targets_rad
+    if measured_joints is not None and np.any(action[:3]):
+        # Scale the coupled arm motion together and keep it within one step of the encoders.
+        desired = desired.copy()
+        desired[:3] = rate_limited_targets(reference[:3], desired[:3], step[:3], uniform=True)
+    targets = rate_limited_targets(previous_target, desired, step, uniform=uniform_rate_limit)
     solved = tcp_kinematics(targets)[0]
     if np.any(solved < workspace_low) or np.any(solved > workspace_high):
         return TargetPreview(None, requested, None, residual, command.motion_scale, "solved_tcp_outside_workspace")

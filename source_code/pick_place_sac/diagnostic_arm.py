@@ -133,6 +133,9 @@ class DiagnosticArmMixin:
         self._growth_from = self._last_tracking_error.copy()
         self._growing_since = np.full(len(JOINT_NAMES), np.inf)
         self._lagging_since = self._growing_since.copy()
+        if self._policy_control:
+            self._arm_stalled_since = self._growing_since[:3].copy()
+            self._arm_tracking_position = np.asarray(self._measured, dtype=float)[:3].copy()
         self._diag_state, self._diag_reason = "armed", ""
         return response
 
@@ -201,6 +204,15 @@ class DiagnosticArmMixin:
         # The closing gripper can have a steady residual while holding a cube.
         stalled = stamp - self._lagging_since >= COMMAND_TIMEOUT_S
         if np.any(stalled[:-1]) or (stalled[-1] and signed_error[-1] > 0):
+            return "policy_tracking_error_persistent"
+        # A capped XYZ goal can stay below the growing-error limit even when the arm is stuck.
+        arm_position = np.asarray(self._measured)[:3]
+        pending = error[:3] > TRACK_TOL_RAD
+        progress = np.abs(applied[:3] - self._arm_tracking_position) - error[:3] > self._encoder_tick
+        restart = ~pending | progress | ~np.isfinite(self._arm_stalled_since)
+        self._arm_tracking_position = np.where(restart, arm_position, self._arm_tracking_position)
+        self._arm_stalled_since = np.where(pending, np.where(restart, stamp, self._arm_stalled_since), np.inf)
+        if np.any(stamp - self._arm_stalled_since >= COMMAND_TIMEOUT_S):
             return "policy_tracking_error_persistent"
         return None
 
