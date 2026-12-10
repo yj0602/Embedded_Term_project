@@ -9,24 +9,24 @@ import time
 
 from mujoco import mju_mat2Quat
 import numpy as np
+import yaml
 
 from perception.policy_adapter import record_to_cube_detection
 
 from .action_mapping import validate_action
-from .diagnostic_protocol import (
-    DEFAULT_CONTROL, HEARTBEAT_TIMEOUT_S, PERIOD_S, POLICY_TRIAL_S, STATUS_TOPIC, Profile, validate_policy_goal,
-)
+from .arm_io_feedback import DEFAULT_CONTROL
 from .observation import CubeDetection
 from .policy_adapter import PolicyRobotDryRun
 from .real_robot_feedback import FeedbackFrame, MAX_CLOCK_LEAD_NS, NS_PER_SECOND, positive_ns, read_jsonl, vector
-from .real_robot_ik import ARM_TARGET_LEAD_RAD, preview_target, tcp_pose
+from .real_robot_ik import preview_target, tcp_pose
 from .record_robot_feedback import (
     APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, MAX_TARGET_AGE_NS, joint_message_record, ordered_values,
 )
-from .robot_action_diagnostic import STOP_CONFIRM_S, RosDiagnostic, await_stop, joint_velocity, wait_snapshot
+from .robot_action_diagnostic import PERIOD_S, RosJointControl, joint_velocity, run_targets
 
 
 PERIOD_NS = round(PERIOD_S * NS_PER_SECOND)
+POLICY_TRIAL_S = 30.
 JOINT_MAX_AGE_NS = 200_000_000
 CUBE_TOPIC = "/pickplace/cube"
 CANDIDATE_TOPIC = "/pickplace/policy_candidate"
@@ -125,7 +125,8 @@ class CandidateLoop:
 
     def ingest_cube(self, record, received_ns):
         stamp_s = record.get("stamp_s")
-        if not isinstance(stamp_s, (int, float)) or not 0 <= stamp_s <= (received_ns + MAX_CLOCK_LEAD_NS) / NS_PER_SECOND:
+        if (not isinstance(stamp_s, (int, float)) or not math.isfinite(stamp_s) or stamp_s < 0
+                or (not self.receipt_age and stamp_s > (received_ns + MAX_CLOCK_LEAD_NS) / NS_PER_SECOND)):
             return
         stamp = round(stamp_s * NS_PER_SECOND)
         detection = (record_to_cube_detection(record, 0.)
@@ -143,14 +144,15 @@ class CandidateLoop:
             return "missing"
         if self.cube.value is None:
             return "invalid"
-        issue = self.cube.issue(now, self.cube_max_age_ns)
+        issue = self.cube.issue(now, self.cube_max_age_ns, receipt_age=self.receipt_age)
         if issue:
             return issue
-        if self.origin is None or self.cube.stamp < self.origin:
+        capture = self.cube.received if self.receipt_age else self.cube.stamp
+        if self.origin is None or capture < self.origin:
             return "before_episode"
         detection = self.cube.value
         snapshot.detection = CubeDetection(detection.plane_xy_m, detection.yaw_rad,
-                                           (self.cube.stamp - self.origin) / NS_PER_SECOND)
+                                           (capture - self.origin) / NS_PER_SECOND)
         return "fresh"
 
     def tick(self, now, steady, *, mode, action_only=False, snapshot=None):
@@ -171,7 +173,7 @@ class CandidateLoop:
         if joint is None:
             issues.append("joint_feedback_missing")
         else:
-            issue = joint.issue(now, JOINT_MAX_AGE_NS, receipt_age=self.receipt_age)
+            issue = joint.issue(now, JOINT_MAX_AGE_NS, receipt_age=self.receipt_age) if snapshot is None else None
             if issue:
                 issues.append(f"joint_feedback_{issue}")
             elif joint.value is None:
@@ -186,10 +188,12 @@ class CandidateLoop:
                 quaternion = wxyz[[1, 2, 3, 0]]
                 if self.origin is None:
                     self.origin = joint.received if self.receipt_age else joint.stamp
-                    if self.cube is not None and self.cube.value is not None and not self.cube.issue(now, self.cube_max_age_ns):
-                        self.origin = min(self.origin, self.cube.stamp)
-        target_issue = "missing" if target is None else target.issue(
-            now, MAX_TARGET_AGE_NS, receipt_age=self.receipt_age)
+                    if (self.cube is not None and self.cube.value is not None
+                            and not self.cube.issue(now, self.cube_max_age_ns, receipt_age=self.receipt_age)):
+                        self.origin = min(self.origin, self.cube.received if self.receipt_age else self.cube.stamp)
+        target_issue = "missing" if target is None else None
+        if target is not None and snapshot is None:
+            target_issue = target.issue(now, MAX_TARGET_AGE_NS, receipt_age=self.receipt_age)
         if target_issue is None and target.value is None:
             target_issue = "invalid"
         if target_issue in ("stale", "future"):
@@ -264,131 +268,30 @@ def print_record(result):
     print(json.dumps(result, allow_nan=False), flush=True)
 
 
-def stop_policy_session(io, session, clock):
-    status = io.read(STATUS_TOPIC)
-    if session is None:
-        deadline = clock() + STOP_CONFIRM_S
-        while clock() < deadline:
-            if status is not None and io.only_guarded_driver():
-                if status.value.get("state") == "disarmed":
-                    return True, status.value.get("reason")
-                if status.value.get("state") == "armed" and status.value.get("session"):
-                    session = status.value["session"]
-                    break
-            io.spin()
-            status = io.read(STATUS_TOPIC)
-        if session is None:
-            return False, "armed_session_not_confirmed"
-    if status is None or (status.value.get("session") == session and status.value.get("state") != "disarmed"):
-        io.request_stop()
-    return await_stop(io, session, clock)
-
-
-def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL_S, limits=None,
+def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL_S, limits=None,
                emit=print_record, clock=time.monotonic):
-    """Use the same measured-TCP/applied-target mapping for every Action source."""
-    session = last_ticket = acknowledged = awaiting_since = None
-    source_done = False
-    reason, confirmed, stop_reason = "completed", None, None
-    sent = steps = 0
-    outside_workspace = None
+    """Map direct and SAC Actions to the same Week9 JointState targets."""
     if limits is None:
-        limits = profile.low, profile.high
-    try:
-        _, _, initial = wait_snapshot(io, execute, profile, clock, policy_control=True)
-        if execute:
-            session = initial["session"]
-        tick = clock()
-        deadline = tick + duration
-        while tick < deadline:
-            while (remaining := tick - clock()) > 0.:
-                io.spin(min(.02, remaining))
-            now = clock()
-            # Preserve the 40 ms grid, skipping missed slots without replaying Actions in a burst.
-            tick += PERIOD_S * (1 + max(0, int((now - tick) / PERIOD_S)))
-            if now >= deadline:
-                break
-            joint = io.read(JOINT_TOPIC)
-            if joint is None:
-                raise ValueError("joint_feedback_timeout")
-            measured = np.asarray(joint.value, dtype=float)
-            if execute:
-                status = io.read(STATUS_TOPIC)
-                if status is None:
-                    raise ValueError("driver_status_timeout")
-                state = status.value
-                if state.get("session") != session or state.get("state") not in ("armed", "active"):
-                    raise ValueError(state.get("reason") or "driver_session_ended")
-                accepted = state.get("accepted_ticket")
-                if accepted != acknowledged:
-                    acknowledged = accepted
-                    awaiting_since = None if accepted == last_ticket else now
-                if awaiting_since is not None and now - awaiting_since >= HEARTBEAT_TIMEOUT_S:
-                    raise ValueError("policy_command_accept_timeout")
-                if source_done and last_ticket == acknowledged:
-                    break
-                ticket = state.get("ticket")
-                if source_done or not ticket or ticket == last_ticket or not state.get("ready_for_target"):
-                    continue
-                applied, applied_sample = state.get("applied_rad"), status
-                if vector(applied, len(JOINT_NAMES)) is None:
-                    raise ValueError("invalid_driver_applied_target")
-            else:
-                previous = io.read(APPLIED_TARGET_TOPIC)
-                applied_sample = joint if previous is None else previous
-                applied = applied_sample.value
-            prior = np.asarray(applied, dtype=float)
-            xyz, _ = tcp_pose(measured)
-            if np.any((xyz < profile.workspace[:, 0]) | (xyz > profile.workspace[:, 1])):
-                outside_workspace = dict(tcp_xyz_m=xyz.tolist(), tcp_workspace_m=profile.workspace.tolist())
-                raise ValueError("tcp_outside_workspace")
-            try:
-                action = next_action(joint, Sample(applied_sample.stamp, applied_sample.received_ns, prior))
-            except StopIteration:
-                if not execute or last_ticket == acknowledged:
-                    break
-                source_done = True
-                continue
-            if action is None:
-                if not steps:
-                    continue  # Wait for enough real samples to initialize a policy observation.
-                raise ValueError("policy_observation_unavailable")
-            action = validate_action(action, 6)
-            preview = preview_target(action, xyz, prior, limits, profile.control, PERIOD_S, measured_joints=measured)
-            goal = preview.targets_rad
-            if goal is None:
-                raise ValueError(preview.reason)
-            arm_lead = ARM_TARGET_LEAD_RAD if np.any(action[:3]) else None
-            validate_policy_goal(goal, measured, prior, profile, arm_lead=arm_lead)
-            if execute:
-                io.send_target(goal.tolist(), ticket)
-                last_ticket = ticket
-                if awaiting_since is None:
-                    awaiting_since = clock()
-                sent += 1
-            steps += 1
-            emit(dict(step=steps, hardware_output=execute, action=action.tolist(), goal_rad=goal.tolist(),
-                      measured_rad=measured.tolist(), applied_rad=prior.tolist(), tcp_xyz_m=xyz.tolist(),
-                      requested_tcp_xyz_m=preview.requested_tcp_xyz_m.tolist(),
-                      goal_tcp_xyz_m=preview.solved_tcp_xyz_m.tolist(),
-                      applied_tcp_xyz_m=tcp_pose(prior)[0].tolist(),
-                      tracking_error_rad=np.abs(prior - measured).tolist(), joint_age_ms=(now - joint.arrival) * 1000.))
-        if not steps:
-            raise ValueError("no_policy_actions_executed")
-        if source_done and last_ticket != acknowledged:
-            status = io.read(STATUS_TOPIC)
-            if status is None or status.value.get("accepted_ticket") != last_ticket:
-                raise ValueError("policy_last_command_unconfirmed")
-    except KeyboardInterrupt:
-        reason = "interrupted"
-    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
-        reason = str(exc)
-    finally:
-        if execute:
-            confirmed, stop_reason = stop_policy_session(io, session, clock)
-    result = dict(reason=reason, commands_sent=sent, steps=steps, torque_off_confirmed=confirmed, stop_reason=stop_reason)
-    if outside_workspace is not None:
-        result.update(outside_workspace)
+        limits = np.asarray([control["joint_limits_rad"][name] for name in JOINT_NAMES]).T
+
+    def next_goal(joint, applied):
+        prior = np.asarray(applied.value, dtype=float)
+        measured = np.asarray(joint.value, dtype=float)
+        action = next_action(joint, Sample(applied.stamp, applied.received_ns, prior))
+        if action is None:
+            return None
+        xyz, _ = tcp_pose(measured)
+        preview = preview_target(action, xyz, prior, limits, control, PERIOD_S,
+                                 measured_joints=measured, driver_rate_limit=False)
+        goal = preview.targets_rad
+        if goal is None:
+            raise ValueError(preview.reason)
+        return goal, dict(action=np.asarray(action).tolist(), goal_rad=goal.tolist(),
+                          measured_rad=measured.tolist(), applied_rad=prior.tolist(), tcp_xyz_m=xyz.tolist(),
+                          requested_tcp_xyz_m=preview.requested_tcp_xyz_m.tolist(),
+                          goal_tcp_xyz_m=preview.solved_tcp_xyz_m.tolist())
+
+    result = run_targets(io, next_goal, execute=execute, duration=duration, emit=emit, clock=clock)
     emit(result)
     return result
 
@@ -400,10 +303,10 @@ def stream(args):
     from std_msgs.msg import String
 
     rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
-    node = io = None
+    node = None
     try:
         node = rclpy.create_node("term_sensor36_policy_stream")
-        io = RosDiagnostic(node, rclpy.spin_once, args.execute, policy_control=True)
+        io = RosJointControl(node, rclpy.spin_once, args.execute)
         if not 0. < args.duration <= POLICY_TRIAL_S:
             raise ValueError(f"stream duration must be in (0, {POLICY_TRIAL_S:g}] seconds")
         loop = None
@@ -413,21 +316,22 @@ def stream(args):
             if not isinstance(rows, list) or not rows:
                 raise ValueError("--actions requires a nonempty JSON array of 6D Actions")
             actions = iter([validate_action(row, 6) for row in rows])
-            profile = Profile.load(DEFAULT_CONTROL)
+            control = yaml.safe_load(DEFAULT_CONTROL.read_text(encoding="utf-8"))
         else:
             import torch
 
             torch.set_num_threads(1)
             loop = CandidateLoop(args.bundle, receipt_age=True)
             limits = loop.runner.limits
-            profile = Profile.load(args.bundle / "policy_control.yaml")
+            control = loop.runner.config
 
         def next_action(joint, target):
             if loop is None:
                 return next(actions)
             now = node.get_clock().now().nanoseconds
             if not loop.runner.policy.calls and (
-                loop.cube is None or loop.cube.value is None or loop.cube.issue(now, loop.cube_max_age_ns)
+                loop.cube is None or loop.cube.value is None
+                or loop.cube.issue(now, loop.cube_max_age_ns, receipt_age=True)
             ):
                 return None
             snapshot = (Sample(joint.stamp, joint.received_ns, np.asarray(joint.value)),
@@ -450,14 +354,9 @@ def stream(args):
 
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
             node.create_subscription(String, CUBE_TOPIC, receive_cube, qos)
-        result = run_stream(io, profile, next_action, execute=args.execute, duration=args.duration, limits=limits)
-        return 0 if result["reason"] in ("completed", "interrupted") and (
+        result = run_stream(io, control, next_action, execute=args.execute, duration=args.duration, limits=limits)
+        return 0 if result["reason"] == "completed" and (
             not args.execute or result["torque_off_confirmed"]) else 2
-    except (OSError, ValueError, TypeError, KeyError, ImportError, RuntimeError, KeyboardInterrupt):
-        if args.execute and io is not None:
-            confirmed, reason = stop_policy_session(io, None, time.monotonic)
-            print_record(dict(torque_off_confirmed=confirmed, stop_reason=reason))
-        raise
     finally:
         if node is not None:
             node.destroy_node()
@@ -531,7 +430,7 @@ def main():
     source = online.add_mutually_exclusive_group(required=True)
     source.add_argument("--actions", type=Path, help="JSON array of normalized six-axis Actions")
     source.add_argument("--bundle", type=Path, help="Sensor36 SAC policy bundle")
-    online.add_argument("--execute", action="store_true", help="Publish to the armed Jetson policy-control driver")
+    online.add_argument("--execute", action="store_true", help="Enable torque and publish Week9 joint targets")
     online.add_argument("--duration", type=float, default=POLICY_TRIAL_S)
     for mode in (ros, offline):
         mode.add_argument("--bundle", type=Path, required=True)

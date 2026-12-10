@@ -66,19 +66,13 @@ action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 
 ## ROS 2 후보 출력과 기록 재생
 
-직접 Action 연속 실행은 기존 진단 드라이버의 `--action-session`으로 수행한다. PC는 최신 관절 위치와 전송 목표로 각 Action의 후보를 계산하고, 한 목표의 도달을 확인한 뒤 다음 Action을 읽는다. [연속 실행 절차](REAL_ROBOT_CHECKLIST.md#7-직접-action-연속-실행)
+40 ms 실행은 `ros_policy_candidate stream --bundle <경로>`를 사용한다. `--actions <JSON>`으로 직접 Action을 입력해도 같은 매핑과 IK를 사용한다. `--execute`를 지정하면 첫 후보를 계산한 뒤 Week9 토크 서비스를 호출하고, `/joint_targets`로 목표를 보내며, 종료 시 토크를 끈다. [실행 명령](REAL_ROBOT_CHECKLIST.md#8-40-ms-연속-정책-제어)
 
-최종 40 ms 실행은 `ros_policy_candidate stream --bundle <경로>`를 사용한다. 동일한 Action Mapping 및 IK 경로에 `--actions <JSON>`으로 직접 입력할 수 있다. 발행은 `--execute`와 Jetson의 토크 활성화가 모두 필요하다. [실행 명령](REAL_ROBOT_CHECKLIST.md#8-40-ms-연속-정책-제어)
-
-실물 스트림의 적용 목표는 Jetson 상태 메시지에 담긴 토큰 기준값을 쓴다. 새 명령 수락으로 Jetson의 로컬 watchdog을 갱신한다. 작업공간 밖의 실측 자세에서는 목표를 발행하지 않는다. 학습 YAML과 동일한 작업공간 안에서 시작한다.
-
-실물 XYZ의 팔 관절 목표는 수신·보간 간격을 기준으로 실측보다 앞서는 양을 제한한다. 실제 전송 속도는 Week9 드라이버가 제어한다.
-
-정책 없이 Action을 직접 넣는 실물 진단은 `pick_place_sac.robot_action_diagnostic`에서 진행한다. 진단 전용 Jetson 드라이버가 `/robot/diagnostic_joint_targets`의 1회 목표를 처리한다. 앞뒤 상태 확인과 승인 절차는 [실물 진단 절차](REAL_ROBOT_CHECKLIST.md#6-정책-없는-ros-2-단일-action-진단)에 있다.
+이전 목표 관측은 `/robot/applied_joint_targets`에서 가져온다. PC는 Action 스케일과 IK를 적용하고, Jetson의 Week9 드라이버가 모터 속도와 보간을 담당한다. 실물 스트림은 직전 목표에 대한 실측 도달을 기다리지 않고 40 ms마다 새 목표를 계산한다.
 
 `pick_place_sac.ros_policy_candidate`는 40 ms Sensor36 정책 묶음을 사용한다. `/real/joint_states`와 `/robot/applied_joint_targets`는 `sensor_msgs/msg/JointState`, `/pickplace/cube`는 `std_msgs/msg/String`이다. 관절 위치와 같은 샘플에서 `base_link` TCP를 계산한다. `--publish-candidates`로 선택하는 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 후보 토픽이다. 기본 출력은 표준 출력의 JSONL이다.
 
-MuJoCo와 미리보기는 원본 YAML의 `timing.rate_reference_period_s`로 주기별 증분을 계산한다. 25 ms 프로필의 증분에는 40 ms에서 `1.6`을 곱한다. 기준 주기 키가 없는 이전 프로필은 기존 주기당 값을 사용한다. 양쪽 모두 작업공간·관절 한계 내에서 IK와 백트래킹을 계산하고, Sensor36의 드라이버 각속도 제한을 IK 이후 적용한다. 실물 후보 경로에서는 속도 제한 후 TCP 작업공간 검사까지 통과한 6관절 목표만 출력한다. IK 거부 시 시뮬레이션은 기존 그리퍼 반응을 유지하고 ROS 후보 출력은 그 주기를 차단한다. YAML 해시 검증은 LF/CRLF 변환을 허용하며 정책 ZIP 해시는 바이트 단위로 비교한다.
+MuJoCo와 미리보기는 원본 YAML의 `timing.rate_reference_period_s`로 주기별 증분을 계산한다. 25 ms 프로필의 증분에는 40 ms에서 `1.6`을 곱한다. 기준 주기 키가 없는 이전 프로필은 기존 주기당 값을 사용한다. 양쪽 모두 작업공간·관절 한계 내에서 IK와 백트래킹을 계산한다. 실물 스트림에서는 IK 결과를 Week9에 전달하고, 드라이버가 실제 보간 속도와 전송 TCP 범위를 제한한다. IK 거부 시 시뮬레이션은 기존 그리퍼 반응을 유지하고 ROS 후보 출력은 그 주기를 차단한다. YAML 해시 검증은 LF/CRLF 변환을 허용하며 정책 ZIP 해시는 바이트 단위로 비교한다.
 
 다음 명령은 `source_code`에서 실행한다. 실물 후보 모드는 실습 ROS 2 환경을 source한 터미널과 `rclpy`를 불러올 수 있는 정책 Python 환경이 필요하다. 정지한 준비 자세에서 프로세스를 시작하면 정책 센서 기억을 한 번 초기화한다. `<...>`는 실제 파일이나 경로로 바꾼다.
 

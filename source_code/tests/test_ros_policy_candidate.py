@@ -274,7 +274,8 @@ class CandidateLoopTest(unittest.TestCase):
                                                     [.1, 0., 0., 0., 0., 0.]]), encoding="utf-8")
                 applied = Q.copy()
                 applied[3:5] = [.023, .030]
-                arguments = ["--bundle", str(BUNDLE)] if use_bundle else ["--actions", str(actions_path)]
+                arguments = (["--bundle", "policies/sensor36_v11g_sac"]
+                             if use_bundle else ["--actions", str(actions_path)])
                 subscribers = {}
                 node = Mock()
                 node.create_subscription.side_effect = lambda _, topic, cb, _qos: subscribers.update({topic: cb})

@@ -7,9 +7,19 @@ from pathlib import Path
 import signal
 import time
 
+import numpy as np
+import yaml
+
+from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, tcp_pose
+from .record_robot_feedback import JOINT_NAMES
+
 
 APPLIED_TARGET_TOPIC = "/robot/applied_joint_targets"
 WRIST_READBACK_SERVICE = "/robot/read_wrist_registers"
+TARGET_TOPIC = "/joint_targets"
+TORQUE_SERVICE = "/robot/set_torque"
+COMM_TIMEOUT_S = .5
+DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_v11g_sac/policy_control.yaml"
 
 # STS registers 40–66 cover torque, goal position, present position and moving.
 STS_TORQUE_ENABLE = 40
@@ -111,24 +121,111 @@ class AppliedTargetBus:
         self.bus.close()
 
 
+class ArmWatchdogMixin:
+    """Use Week9 joint targets and stop locally when commands or feedback stop."""
+
+    def __init__(self, bus, config, *, workspace):
+        from rclpy.clock import Clock, ClockType
+
+        super().__init__(bus, config)
+        self._workspace = np.asarray(workspace, dtype=float)
+        self._last_target_at = None
+        self._bus.check_target = self._check_target
+        self._bus.verify_torque_off()
+        self.destroy_timer(self._control_timer)
+        clock = Clock(clock_type=ClockType.STEADY_TIME)
+        self._control_timer = self.create_timer(1. / config.control_hz, self._control_step, clock=clock)
+
+    def _check_target(self, _raw, sent):
+        xyz, _ = tcp_pose(sent)
+        if np.any((xyz < self._workspace[:, 0]) | (xyz > self._workspace[:, 1])):
+            raise ValueError("tcp_outside_workspace")
+        for name, angle in zip(self._config.joint_names, sent, strict=True):
+            low, high = self._config.limit_rad[name]
+            if not low <= angle <= high:
+                raise ValueError(f"{name} actuator target outside joint limits")
+
+    @staticmethod
+    def _stale(stamp, now):
+        return stamp is None or now - stamp >= COMM_TIMEOUT_S
+
+    def _on_target(self, message):
+        if not self._torque_enabled:
+            return
+        now = time.monotonic()
+        if self._stale(self._last_target_at, now) or self._stale(self._bus.last_read_s, now):
+            self._stop_motion("communication_lost")
+            return
+        # Week9 sets this flag only when it accepts the JointState.
+        was_moving = self._moving_to_target
+        self._moving_to_target = False
+        super()._on_target(message)
+        if self._moving_to_target:
+            self._last_target_at = now
+        else:
+            self._moving_to_target = was_moving
+
+    def _stop_motion(self, reason):
+        self._torque_enabled = self._moving_to_target = False
+        self._commanded = self._last_target_at = None
+        self._targets.clear()
+        try:
+            self._bus.disable_torque()
+            self._bus.verify_torque_off()
+        except Exception as exc:
+            message = f"{reason}: torque off unconfirmed: {exc}"
+            self.get_logger().error(message)
+            return False, message
+        self.get_logger().warning(reason)
+        return True, reason
+
+    def _on_set_torque(self, request, response):
+        if not request.data:
+            response.success, response.message = self._stop_motion("manual_stop")
+            return response
+        if self._torque_enabled:
+            return super()._on_set_torque(request, response)
+        if self._stale(self._bus.last_read_s, time.monotonic()):
+            response.success, response.message = False, "joint_feedback_unavailable"
+            return response
+        try:
+            self._check_target(self._measured, self._measured)
+        except ValueError as exc:
+            response.success, response.message = False, str(exc)
+            return response
+        response = super()._on_set_torque(request, response)
+        if response.success:
+            self._last_target_at = time.monotonic()
+        else:
+            self._stop_motion("torque_enable_failed")
+        return response
+
+    def _control_step(self):
+        if not self._torque_enabled:
+            return
+        now = time.monotonic()
+        if self._stale(self._last_target_at, now):
+            self._stop_motion("joint_target_timeout")
+        elif self._stale(self._bus.last_read_s, now):
+            self._stop_motion("joint_feedback_timeout")
+        else:
+            super()._control_step()
+            if self._bus.write_failed:
+                self._stop_motion("joint_write_failed")
+
+    def stop(self):
+        try:
+            self._stop_motion("shutdown")
+        finally:
+            self._bus.close()
+
+
 def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--diagnostic", action="store_true", help="Use the guarded one-shot diagnostic topics")
-    modes.add_argument("--policy-control", action="store_true", help="Accept guarded 40 ms policy targets")
-    parser.add_argument("--action-session", action="store_true", help="Allow sequential targets in one diagnostic session")
-    parser.add_argument("--workspace-entry", action="store_true", help="Allow bounded inward diagnostic steps")
-    parser.add_argument("--ready-pose", action="store_true", help="Allow bounded ready-pose target accumulation")
-    parser.add_argument("--diagnostic-control", type=Path, help="Control YAML shared with the diagnostic client")
+    parser.add_argument("--control", type=Path, default=DEFAULT_CONTROL,
+                        help="Policy control YAML for the TCP workspace")
     options, ros_args = parser.parse_known_args(args)
-    if options.diagnostic_control is not None and not (options.diagnostic or options.policy_control):
-        parser.error("--diagnostic-control requires --diagnostic or --policy-control")
-    if options.action_session and not options.diagnostic:
-        parser.error("--action-session requires --diagnostic")
-    if options.workspace_entry and not options.action_session:
-        parser.error("--workspace-entry requires --diagnostic --action-session")
-    if options.ready_pose and (not options.action_session or options.workspace_entry):
-        parser.error("--ready-pose requires --diagnostic --action-session without --workspace-entry")
+    workspace = yaml.safe_load(options.control.read_text(encoding="utf-8"))["tcp_workspace_m"]
 
     import rclpy
     from ament_index_python.packages import get_package_share_directory
@@ -138,39 +235,22 @@ def main(args=None):
     from week09_mujoco_ros.arm_io import ArmIoNode
     from week09_mujoco_ros.hardware_interface import FeetechBus, load_joint_config
 
-    driver_type = ArmIoNode
-    kwargs = {}
-    if options.diagnostic or options.policy_control:
-        from .diagnostic_arm import DiagnosticArmMixin
-        from .diagnostic_protocol import DEFAULT_CONTROL, Profile, SPEED_RAD_S
+    class ArmIo(ArmWatchdogMixin, ArmIoNode):
+        pass
 
-        class DiagnosticArmIo(DiagnosticArmMixin, ArmIoNode):
-            pass
-
-        driver_type = DiagnosticArmIo
-        kwargs["profile"] = Profile.load(options.diagnostic_control or DEFAULT_CONTROL)
-        kwargs["action_session"] = options.action_session
-        kwargs["policy_control"] = options.policy_control
-        kwargs["workspace_entry"] = options.workspace_entry
-        kwargs["ready_pose"] = options.ready_pose
     rclpy.init(args=ros_args)
     bus = node = None
     try:
         share = Path(get_package_share_directory("week09_mujoco_ros"))
         config = load_joint_config(str(share / "config" / "joints.yaml"))
-        if options.policy_control:
-            from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S
-
-            config = replace(config, max_vel_rad_s={
-                name: min(config.max_vel_rad_s[name], speed)
-                for name, speed in zip(config.joint_names, DRIVER_SPEED_LIMITS_RAD_S, strict=True)
-            })
-        elif options.diagnostic:
-            config = replace(config, max_vel_rad_s={
-                name: min(speed, SPEED_RAD_S) for name, speed in config.max_vel_rad_s.items()
-            })
+        if tuple(config.joint_names) != JOINT_NAMES:
+            raise ValueError("Unexpected Week9 joint order")
+        config = replace(config, max_vel_rad_s={
+            name: min(config.max_vel_rad_s[name], speed)
+            for name, speed in zip(config.joint_names, DRIVER_SPEED_LIMITS_RAD_S, strict=True)
+        })
         bus = AppliedTargetBus(FeetechBus(config), config.joint_names)
-        node = driver_type(bus, config, **kwargs)
+        node = ArmIo(bus, config, workspace=workspace)
         publisher = node.create_publisher(JointState, APPLIED_TARGET_TOPIC, 10)
 
         def publish(positions):

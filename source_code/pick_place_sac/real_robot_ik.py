@@ -94,8 +94,8 @@ class TargetPreview:
 
 
 def preview_target(action, measured_xyz, previous_target, limits, config, period_s, *,
-                   uniform_rate_limit=False, measured_joints=None):
-    """Apply the simulation's 6D mapping and the driver-rate cap after IK."""
+                   uniform_rate_limit=False, measured_joints=None, driver_rate_limit=True):
+    """Apply the 6D mapping. An online Week9 controller applies its own speed limit."""
     action = validate_action(action, 6)
     measured_xyz = np.asarray(measured_xyz, dtype=float)
     previous_target = np.asarray(previous_target, dtype=float)
@@ -131,6 +131,8 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
     step = np.minimum(joint_step, DRIVER_SPEED_LIMITS_RAD_S * period_s)
 
     def limit_targets(target):
+        if not driver_rate_limit:
+            return target
         limited = rate_limited_targets(previous_target, target, step, uniform=uniform_rate_limit)
         if measured_joints is not None and np.any(action[:3]):
             # Preserve the coupled IK direction. Week9 limits the actual speed of this move.
@@ -140,7 +142,7 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
 
     def solve_pose(xyz, roll, flex, *, prior):
         nonlocal x_direction_rejected
-        if guard_x:
+        if guard_x and driver_rate_limit:
             # Solve with the wrist pose that the command's speed limit can actually reach.
             flex, roll = rate_limited_targets(previous_target[3:5], [flex, roll], step[3:5])
         if not (joint_low[3] <= flex <= joint_high[3] and joint_low[4] <= roll <= joint_high[4]):
