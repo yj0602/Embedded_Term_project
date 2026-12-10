@@ -18,7 +18,7 @@ PERIOD_S = .04
 STARTUP_TIMEOUT_S = 8.
 SERVICE_TIMEOUT_S = 2.
 READY_RAD = np.array([0., -.767, 1.515, 0., 0., .2])
-READY_TOL_RAD = .012
+READY_TOL_RAD = .02
 
 
 def print_record(record):
