@@ -102,4 +102,15 @@ for frame in aligned_feedback(read_jsonl(open("feedback.jsonl"))):
 5. **IK 수용 기준.** C 미리보기 IK는 잔차 1 mm 초과를 거부한다. 거부 빈도를 기록한다.
 6. **주기·지연.** 측정값을 `policy_control.yaml`의 `measured_hardware_period_s`, `measured_hardware_latency_s`에 기록할 수 있게 전달한다.
 
+## 실물 첫 정책 시험 전 확인 (12/10, A 시뮬레이션 점검 기준)
+
+`feature/jimin`(c1ca1cd) 코드로 최종 후보를 다시 평가했다. 개발 36000의 33회가 main 코드와 회차별로 같다(성공 여부·시간·스텝, 23/30). A·B·C 연결은 코드상 `feature/jimin`에 모두 있다: `perception.vision_node` → `/pickplace/cube` → `pick_place_sac.ros_policy_candidate stream --bundle …` → Jetson `arm_io_feedback --policy-control`.
+
+1. **정책 폴더.** `REAL_ROBOT_CHECKLIST.md` 8절의 `--bundle policies/sensor36_final`은 12/5 정책(개발 3/30)이다. 최종 후보는 `--bundle policies/sensor36_v11g_sac`다. 제어 YAML은 모든 묶음이 같다.
+2. **시작 자세.** 정책은 공식 준비 자세에서만 학습했다: 관절 `[0.0, -0.767, 1.515, 0.0, 0.0]` rad(shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll), 그리퍼 0.2 rad, 시뮬레이션 TCP 약 `[225, 0, 15]` mm. 체크리스트의 실측 TCP `[160, -41, 57]` mm는 다른 자세다. 작업공간 진입은 X만 맞추므로, 정책 시작 전에 관절을 준비 자세로 옮긴다(토크 OFF에서 손으로 맞춘 뒤 `/real/joint_states` 확인, 또는 Week9 `/joint_targets`로 이동). 같은 관절값에서 실측 TCP가 위 값과 맞는지로 영점·TCP 보정을 확인한다. 시뮬레이션에서 5관절에 ±0.02 rad 무작위 오차를 주면 개발 36000 성공이 23 → 18, ±0.05 rad면 17(중앙 1/3), ±0.10 rad면 11이다. 관절마다 약 0.02 rad(약 13틱) 안으로 맞추고, 손보다 드라이버 명령으로 옮기는 편이 낫다.
+3. **B 설정.** `vision_node`는 `--calibration`(실험실 보정 파일)이 필수다. 기본 `perception/config/vision.json`은 시뮬레이션 초록 큐브 색 범위다. 실물 큐브용 `vision_real.json`은 `feature/perception-real-camera`(9503983)에만 있으므로 `--settings`로 지정하거나 병합한다.
+4. **지연과 서보 데드밴드에 민감하다 (시뮬레이션, 가정 크기).** 개발 36000 성공: 기준 23, 명령 지연 40 ms 9(36030: 19 → 12), 80 ms 13, 서보 데드밴드 2틱 3, 5틱 0. 검출 XY 잡음 2 mm·편향 3 mm·yaw 잡음 3°는 19–21로 영향이 작다. 실패는 운반까지 되고 목표 밖(1–17 mm)에 놓는 경우다. 실물에서 **명령→움직임 지연**과 **관절별 최소 이동량(데드밴드, 틱)**을 측정해 A에 전달한다.
+5. **추종 감시 기준과 서보 정밀도.** `diagnostic_protocol.py`의 도달 판정 0.002 rad(약 1.3틱), 정체 판정 0.004 rad·0.75 s, 오차 증가 0.2 s, heartbeat·피드백·토큰 0.2–0.25 s는 서보가 1–2틱 앞에서 멈추거나 네트워크가 잠깐 늦으면 토크를 끌 수 있다(가설: 손목 roll 5틱 시험의 타임아웃과 맞는다). 4의 측정값보다 넉넉하게 정한다.
+6. **기록.** 첫 시험의 목표는 성공보다 기록이다. 정책 입력 obs33, 출력 action6, 요청·전송·실측 관절, 큐브 검출을 시도마다 저장해 A에 전달하면 시뮬레이션에서 그대로 재생해 차이를 분석한다.
+
 이전 후보 정책(33D 학생 GRU)의 연동·강건성 평가는 [A 진행 기록](docs/progress/A_PROGRESS_LOG.md)에 있다.
