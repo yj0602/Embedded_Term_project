@@ -12,7 +12,7 @@ import numpy as np
 from .action_mapping import action_steps, rate_limited_targets, validate_action
 from .diagnostic_protocol import (
     ACK_TOL_RAD, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, DRIVER_NAME, ENTRY_X_MIN_M, FEEDBACK_TIMEOUT_S, HEARTBEAT_PERIOD_S,
-    HEARTBEAT_TOPIC, PERIOD_S, STATUS_TOPIC, STEP_RAD, TARGET_TOPIC, TRACK_TOL_RAD, Profile,
+    HEARTBEAT_TOPIC, PERIOD_S, READY_LEAD_RAD, STATUS_TOPIC, STEP_RAD, TARGET_TOPIC, TRACK_TOL_RAD, Profile,
     WRIST_ROLL_INDEX, WRIST_ROLL_STEP_MAX_RAD, target_errors, validate_entry_goal, validate_goal, validate_pose,
 )
 from .real_robot_ik import preview_target, tcp_pose
@@ -61,29 +61,38 @@ def ready_path(start, check):
     points = [check(start)]
     steps = max(1, int(np.ceil(np.max(np.abs(READY_RAD - start)) / STEP_RAD)))
     # Sample both the endpoints and midpoints of the bounded joint path.
-    for fraction in np.linspace(0., 1., 2 * steps + 1)[1:]:
-        points.append(check(start + (READY_RAD - start) * fraction))
+    for distance in np.arange(1, 2 * steps + 1) * (STEP_RAD / 2):
+        points.append(check(start + np.clip(READY_RAD - start, -distance, distance)))
     return dict(start_tcp_xyz_m=points[0].tolist(), goal_tcp_xyz_m=points[-1].tolist(),
                 min_tcp_z_m=float(min(point[2] for point in points)))
 
 
-def ready_source(check):
-    checked = False
+def ready_source(check, clock=time.monotonic):
+    last_motion = position = None
 
     def next_goal(measured, applied):
-        nonlocal checked
+        nonlocal last_motion, position
         measured, applied = np.asarray(measured), np.asarray(applied)
-        if not checked:
+        now = clock()
+        if position is None:
             ready_path(measured, check)
-            checked = True
+            position = measured.copy()
+            last_motion = np.full(len(measured), now)
         check(measured)
-        if (np.max(np.abs(READY_RAD - measured)) <= TRACK_TOL_RAD
-                and np.max(np.abs(READY_RAD - applied)) <= ACK_TOL_RAD):
+        pending = np.abs(READY_RAD - measured) > TRACK_TOL_RAD
+        if not np.any(pending) and np.max(np.abs(READY_RAD - applied)) <= ACK_TOL_RAD:
             return None
+        progress = np.abs(READY_RAD - position) - np.abs(READY_RAD - measured) >= ENCODER_TICK_RAD * .99
+        reset = progress | ~pending
+        last_motion[reset] = now
+        position[reset] = measured[reset]
+        if np.any(pending & (now - last_motion >= COMMAND_TIMEOUT_S)):
+            raise ValueError("ready_pose_tracking_stalled")
+        # Leave half a tick for the driver's encoder rounding at the lead boundary.
+        lead = READY_LEAD_RAD - ENCODER_TICK_RAD / 2
         error = READY_RAD - applied
-        if np.max(np.abs(error)) <= ACK_TOL_RAD:
-            raise ValueError("ready_pose_not_reached_in_feedback")
-        goal = applied + error * min(1., STEP_RAD / np.max(np.abs(error)))
+        room = np.maximum(0., lead - np.sign(error) * (applied - measured))
+        goal = applied + np.sign(error) * np.minimum(np.minimum(np.abs(error), STEP_RAD), room)
         for pose in (applied, (applied + goal) * .5, (measured + goal) * .5, goal):
             check(pose)
         return "ready_pose", goal
@@ -116,10 +125,6 @@ def plan_action(kind, values, measured, prior, profile):
                     joint_delta_rad=(goal - prior).tolist(), start_tcp_xyz_m=xyz.tolist(),
                     requested_tcp_xyz_m=clipped.tolist(), candidate_tcp_xyz_m=tcp.tolist())
     validate_goal(prior, measured, prior, profile)
-    if kind == "ready_pose":
-        validate_goal(values, measured, prior, profile)
-        return dict(policy_action=None, joint_target_rad=values.tolist(),
-                    start_tcp_xyz_m=validate_pose(measured, profile).tolist())
     if kind == "joint_ticks":
         name, ticks = values
         axis = JOINT_NAMES.index(name)
@@ -296,7 +301,8 @@ class RosDiagnostic:
             self.torque_client.call_async(self.torque_request(data=False))
 
 
-def wait_snapshot(io, execute, profile, clock, *, action_session=False, policy_control=False, workspace_entry=False):
+def wait_snapshot(io, execute, profile, clock, *, action_session=False, policy_control=False,
+                  workspace_entry=False, ready_pose=False):
     deadline = clock() + DISCOVERY_TIMEOUT_S
     while clock() < deadline:
         io.spin()
@@ -316,6 +322,8 @@ def wait_snapshot(io, execute, profile, clock, *, action_session=False, policy_c
             raise ValueError("PC and Jetson disagree on --policy-control mode")
         if bool(state.get("workspace_entry")) != workspace_entry:
             raise ValueError("PC and Jetson disagree on --workspace-entry mode")
+        if bool(state.get("ready_pose")) != ready_pose:
+            raise ValueError("PC and Jetson disagree on --ready-pose mode")
         if state.get("state") != "armed" or joint is None or (not policy_control and applied is None):
             continue
         if action_session and state.get("action_session") is not True:
@@ -336,7 +344,8 @@ def await_stop(io, session, clock):
     return False, "jetson_stop_status_unavailable"
 
 
-def track_target(io, goal, ticket, sent_at, session, clock, result, *, action_session=False, ticket_arrival=None):
+def track_target(io, goal, ticket, sent_at, session, clock, result, *, action_session=False,
+                 ticket_arrival=None, ready_pose=False):
     until = sent_at + COMMAND_TIMEOUT_S
     heartbeat_at = sent_at
     heartbeat_ticket = None
@@ -350,6 +359,9 @@ def track_target(io, goal, ticket, sent_at, session, clock, result, *, action_se
         if (ticket_arrival is not None and status is not None and status.value.get("session") == session
                 and status.value.get("state") == "disarmed" and status.value.get("reason") == "command_timeout"):
             break
+        if (ready_pose and status is not None and status.value.get("session") == session
+                and status.value.get("state") not in ("armed", "active") and status.value.get("reason")):
+            raise ValueError(status.value["reason"])
         if joint is None or applied is None or status is None:
             raise ValueError("feedback_or_communication_lost")
         if (status.value.get("state") not in ("armed", "active")
@@ -377,7 +389,9 @@ def track_target(io, goal, ticket, sent_at, session, clock, result, *, action_se
             ready = not action_session or (
                 status.value.get("ready_for_target") is True and next_ticket and next_ticket != heartbeat_ticket
             )
-            if ready and np.max(write_error) <= ACK_TOL_RAD and np.max(tracking_error) <= TRACK_TOL_RAD:
+            if ready and np.max(write_error) <= ACK_TOL_RAD and (
+                ready_pose or np.max(tracking_error) <= TRACK_TOL_RAD
+            ):
                 settled = joint, applied, status.value
                 if ticket_arrival is None:
                     return settled
@@ -504,17 +518,24 @@ def print_step(row):
     print(json.dumps(row, allow_nan=False), flush=True)
 
 
-def run_sequence(io, next_action, profile, *, emit=print_step, clock=time.monotonic, workspace_entry=False):
+def run_sequence(io, next_action, profile, *, emit=print_step, clock=time.monotonic, workspace_entry=False,
+                 ready_pose=False):
     """Get (kind, values) from the latest measured/applied joints until the source returns None."""
     session = None
     row = None
     summary = dict(status="blocked", steps_completed=0, hardware_output=False)
     try:
         joint, applied, state = wait_snapshot(io, True, profile, clock, action_session=True,
-                                             workspace_entry=workspace_entry)
+                                             workspace_entry=workspace_entry, ready_pose=ready_pose)
         session = state["session"]
         while (item := next_action(joint.value, applied.value)) is not None:
-            plan = plan_action(*item, joint.value, applied.value, profile)
+            if ready_pose:
+                _, goal = item
+                validate_goal(goal, joint.value, applied.value, profile, ready_pose=True)
+                plan = dict(policy_action=None, joint_target_rad=goal,
+                            start_tcp_xyz_m=tcp_pose(joint.value)[0].tolist())
+            else:
+                plan = plan_action(*item, joint.value, applied.value, profile)
             goal = np.asarray(plan["joint_target_rad"])
             row = dict(step=summary["steps_completed"] + 1, action=plan["policy_action"],
                        joint_target_rad=goal.tolist(), measured_rad=list(joint.value),
@@ -524,7 +545,7 @@ def run_sequence(io, next_action, profile, *, emit=print_step, clock=time.monoto
             prior = applied.value
             io.send_target(goal.tolist(), state["ticket"])
             joint, applied, state = track_target(io, goal, state["ticket"], sent_at, session, clock, row.copy(),
-                                                 action_session=True)
+                                                 action_session=True, ready_pose=ready_pose)
             tcp, _ = tcp_pose(joint.value)
             emit(dict(row, measured_rad=list(joint.value), tcp_xyz_m=tcp.tolist(),
                       applied_rad=list(applied.value),
@@ -532,6 +553,9 @@ def run_sequence(io, next_action, profile, *, emit=print_step, clock=time.monoto
                       encoder_target_changed=not np.array_equal(prior, applied.value)))
             row = None
             summary["steps_completed"] += 1
+        if ready_pose:
+            summary["measured_rad"] = list(joint.value)
+            summary["max_ready_error_rad"] = float(np.max(np.abs(READY_RAD - joint.value)))
         summary["status"] = "settled"
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         summary["reason"] = str(exc)
@@ -547,7 +571,10 @@ def run_sequence(io, next_action, profile, *, emit=print_step, clock=time.monoto
             emit(dict(row, reason=str(exc)))
     finally:
         if session is not None:
-            io.request_stop()
+            state = io.read(STATUS_TOPIC)
+            if (not ready_pose or state is None or state.value.get("session") != session
+                    or state.value.get("state") != "disarmed"):
+                io.request_stop()
             confirmed, reason = await_stop(io, session, clock)
             summary.update(torque_off_confirmed=confirmed, stop_reason=reason)
             if not confirmed:
@@ -597,7 +624,7 @@ def run_live(args, kind, values, profile, measurement_csv=None):
         if kind == "ready_pose":
             check = ready_path_checker(profile)
             if args.execute:
-                return run_sequence(io, ready_source(check), profile)
+                return run_sequence(io, ready_source(check), profile, ready_pose=True)
             joint, _, _ = wait_snapshot(io, False, profile, time.monotonic)
             return dict(status="dry_run", hardware_output=False, goal_rad=READY_RAD.tolist(),
                         **ready_path(joint.value, check))

@@ -9,7 +9,7 @@ import numpy as np
 from .action_mapping import action_steps, rate_limited_targets
 from .diagnostic_protocol import (
     ACK_TOL_RAD, ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, FEEDBACK_TIMEOUT_S, HEARTBEAT_TIMEOUT_S, TICKET_TIMEOUT_S,
-    ENTRY_X_MIN_M, PERIOD_S, POLICY_TRIAL_S, TRACK_TOL_RAD,
+    ENTRY_X_MIN_M, PERIOD_S, POLICY_TRIAL_S, READY_LEAD_RAD, TRACK_TOL_RAD,
     HEARTBEAT_TOPIC, STATUS_TOPIC, TARGET_TOPIC, target_errors, validate_entry_goal, validate_goal,
     validate_policy_goal, validate_pose,
 )
@@ -20,7 +20,8 @@ from .record_robot_feedback import JOINT_NAMES
 class DiagnosticArmMixin:
     """Reuse the course driver while guarding its diagnostic-only input."""
 
-    def __init__(self, bus, config, *, profile, action_session=False, policy_control=False, workspace_entry=False):
+    def __init__(self, bus, config, *, profile, action_session=False, policy_control=False, workspace_entry=False,
+                 ready_pose=False):
         from rclpy.clock import Clock, ClockType
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Header, String
@@ -35,6 +36,7 @@ class DiagnosticArmMixin:
         self._diag_action_session = action_session
         self._policy_control = policy_control
         self._workspace_entry = workspace_entry
+        self._ready_pose = ready_pose
         self._entry_x_floor = self._entry_z_floor = None
         if policy_control:
             self._encoder_tick = 2. * np.pi / config.ticks_per_rev
@@ -43,7 +45,7 @@ class DiagnosticArmMixin:
             self._tracking_lag = travel + self._encoder_tick
             _, steps = action_steps(profile.control, PERIOD_S)
             self._arm_target_lead = np.minimum.reduce((travel[:3], steps[:3], ARM_TARGET_LEAD_RAD))
-        if policy_control or workspace_entry:
+        if policy_control or workspace_entry or ready_pose:
             bus.check_target = self._check_driver_target
         self._diag_armed_at = None
         self._diag_session = None
@@ -236,6 +238,8 @@ class DiagnosticArmMixin:
         else:
             validate_pose(raw, self._diag_profile)
             validate_pose(sent, self._diag_profile)
+        if self._ready_pose and np.max(np.abs(np.asarray(sent) - self._measured)) > READY_LEAD_RAD + 1e-10:
+            raise ValueError("ready_pose_target_lead_limit")
         if any(not self._config.limit_rad[name][0] <= min(a, b)
                or max(a, b) > self._config.limit_rad[name][1]
                for name, a, b in zip(JOINT_NAMES, raw, sent, strict=True)):
@@ -282,7 +286,7 @@ class DiagnosticArmMixin:
                     # Keep the other axes at exactly the preceding encoder targets.
                     message.position = goal.tolist()
                 else:
-                    validate_goal(goal, self._measured, prior, self._diag_profile)
+                    validate_goal(goal, self._measured, prior, self._diag_profile, ready_pose=self._ready_pose)
             sent_goal = self._bus._sent_positions(goal)
             self._check_driver_target(goal, sent_goal)
         except (TypeError, ValueError) as exc:
@@ -323,7 +327,9 @@ class DiagnosticArmMixin:
                     goal = np.array([self._targets[name] for name in JOINT_NAMES])
                     applied = self._bus._sent_positions(self._commanded)
                     write_error, tracking_error = target_errors(goal, self._measured, applied)
-                    if np.max(write_error) <= ACK_TOL_RAD and np.max(tracking_error) <= TRACK_TOL_RAD:
+                    if np.max(write_error) <= ACK_TOL_RAD and (
+                        self._ready_pose or np.max(tracking_error) <= TRACK_TOL_RAD
+                    ):
                         self._diag_command_at = None
         ticket = applied = None
         if self._diag_state in ("armed", "active"):
@@ -338,7 +344,8 @@ class DiagnosticArmMixin:
             session=self._diag_session, ticket=ticket, accepted_ticket=self._diag_accepted_ticket,
             accepted_ros_ns=self._diag_accepted_ros_ns, ticket_to_accept_ms=self._diag_ticket_to_accept_ms,
             action_session=self._diag_action_session, ready_for_target=self._ready_for_target(),
-            policy_control=self._policy_control, workspace_entry=self._workspace_entry, applied_rad=applied,
+            policy_control=self._policy_control, workspace_entry=self._workspace_entry,
+            ready_pose=self._ready_pose, applied_rad=applied,
             control_sha256=self._diag_profile.digest,
         ))))
 

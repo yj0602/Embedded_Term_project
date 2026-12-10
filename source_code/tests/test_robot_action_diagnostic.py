@@ -14,7 +14,7 @@ import numpy as np
 from pick_place_sac.arm_io_feedback import AppliedTargetBus
 from pick_place_sac.diagnostic_arm import DiagnosticArmMixin
 from pick_place_sac.diagnostic_protocol import (
-    ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, HEARTBEAT_TIMEOUT_S, HEARTBEAT_TOPIC, STATUS_TOPIC,
+    ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, HEARTBEAT_TIMEOUT_S, HEARTBEAT_TOPIC, READY_LEAD_RAD, STATUS_TOPIC,
     SPEED_RAD_S, STEP_RAD, TARGET_TOPIC, TICKET_TIMEOUT_S, TRACK_TOL_RAD, WRIST_ROLL_STEP_MAX_RAD,
     Profile, target_errors, validate_goal,
 )
@@ -402,11 +402,12 @@ class RobotActionDiagnosticTests(unittest.TestCase):
                 self.setUp()
                 self.driver._measured = READY_RAD + [0., .027, -.035, 0., 0., 0.]
                 self.driver._diag_action_session = True
+                self.driver._ready_pose = True
                 self.arm()
                 self.driver._commanded = self.driver._measured.copy()
                 transport = LocalTransport(self.driver, self.clock, fault=fault)
-                result = run_sequence(transport, ready_source(ready_path_checker(self.profile)), self.profile,
-                                      emit=lambda _: None, clock=self.clock.monotonic)
+                result = run_sequence(transport, ready_source(ready_path_checker(self.profile), self.clock.monotonic),
+                                      self.profile, ready_pose=True, emit=lambda _: None, clock=self.clock.monotonic)
                 self.assertTrue(result["torque_off_confirmed"])
                 if fault is None:
                     self.assertEqual(result["status"], "settled", result)
@@ -414,7 +415,10 @@ class RobotActionDiagnosticTests(unittest.TestCase):
                     self.assertGreater(transport.commands, 1)
                 else:
                     self.assertEqual(result["status"], "blocked")
-                    self.assertEqual(transport.commands, 1, result)
+                    if fault == "sensor_loss":
+                        self.assertEqual(transport.commands, 1, result)
+                    else:
+                        self.assertEqual(result["reason"], "ready_pose_tracking_stalled", result)
 
     def test_sequence_stops_after_a_failed_action_without_sending_the_rest(self):
         self.driver._diag_action_session = True
@@ -512,6 +516,56 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         self.assertTrue(np.all(np.asarray(writes)[:, 3:] == start[3:]))
         with self.assertRaisesRegex(ValueError, "diagnostic_tcp_workspace"):
             validate_goal(start, start, start, self.profile)
+
+    def test_ready_pose_accumulates_beyond_servo_deadband_with_week09(self):
+        config, quantize, course = self.week09_fixture()
+        config = replace(config, max_vel_rad_s=dict.fromkeys(JOINT_NAMES, SPEED_RAD_S))
+        config.clock = self.clock
+        self.bus._sent_positions = quantize
+        driver = FakeGuardedDriver(self.bus, config, profile=self.profile, action_session=True, ready_pose=True)
+        start = quantize(READY_RAD) + ENCODER_TICK_RAD * np.array([0, 14, -14, 0, 0, 0])
+        driver._measured = start.copy()
+        driver._last_write_time = self.clock.monotonic()
+        self.assertTrue(driver._on_set_torque(SimpleNamespace(data=True), SimpleNamespace()).success)
+        driver._commanded = start.copy()
+        driver._targets = dict(zip(JOINT_NAMES, start))
+        writes, rows, heartbeats = [], [], []
+        transport = LocalTransport(driver, self.clock, fault="deadband")
+        base_spin, base_read, base_heartbeat = transport.spin, transport.read, transport.heartbeat
+
+        def write(positions, _speed, _accel):
+            sent = quantize(positions)
+            self.bus.check_target(positions, sent)
+            writes.append(np.asarray(positions).copy())
+            moving = np.abs(sent - driver._measured) > 5.5 * ENCODER_TICK_RAD
+            driver._measured = np.where(moving, sent, driver._measured)
+
+        def spin():
+            self.clock.seconds += 1. / config.control_hz - .02
+            base_spin()
+
+        def heartbeat(ticket):
+            heartbeats.append(self.clock.monotonic())
+            base_heartbeat(ticket)
+
+        self.bus.write_positions = write
+        transport.spin, transport.heartbeat = spin, heartbeat
+        transport.read = lambda topic: (
+            Feedback(self.clock.now().nanoseconds, self.clock.monotonic(), quantize(driver._commanded))
+            if topic == APPLIED_TARGET_TOPIC and driver._commanded is not None else base_read(topic))
+        with patch.object(FakeCourseArm, "_control_step", course._control_step), patch.object(
+                FakeCourseArm, "_on_target", course._on_target):
+            result = run_sequence(transport, ready_source(ready_path_checker(self.profile), self.clock.monotonic),
+                                  self.profile, ready_pose=True, emit=rows.append, clock=self.clock.monotonic)
+        self.assertEqual(result["status"], "settled", result)
+        self.assertTrue(result["torque_off_confirmed"])
+        np.testing.assert_allclose(rows[0]["measured_rad"], start)
+        self.assertGreater(abs(rows[-1]["measured_rad"][2] - start[2]), 5 * ENCODER_TICK_RAD)
+        self.assertGreater(len(heartbeats), 0)
+        self.assertLessEqual(np.max(np.abs(np.diff([start, *writes], axis=0))),
+                             SPEED_RAD_S / config.control_hz + 1e-10)
+        self.assertLessEqual(np.max(np.abs([row["tracking_error_rad"] for row in rows])),
+                             READY_LEAD_RAD + 1e-10)
 
     def test_actual_week09_ramp_with_encoder_quantization_and_lag(self):
         config, self.bus._sent_positions, course = self.week09_fixture()

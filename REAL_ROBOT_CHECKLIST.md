@@ -239,11 +239,11 @@ PC는 마지막 실제 관측을 40 ms 주기에서 재사용할 수 있다. Jet
 
 관절 순서는 `shoulder_pan`, `shoulder_lift`, `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper`다. 목표는 `[0, -0.767, 1.515, 0, 0, 0.2] rad`이며 TCP는 약 `[225, 0, 15] mm`다. 실물 영점과 회전 방향을 Week9 설정 및 관절 피드백과 대조한다. 빈손에서 실물 작업판, 팔 링크, 카메라와 케이블의 여유를 확인한다.
 
-`--ready-pose`는 실측 자세에서 관절 경로를 샘플링해 TCP 제한과 MuJoCo 모델의 이동 링크·작업판 접촉을 검사한다. 실물 여유는 현장에서 따로 확인한다. 기존 보호 세션의 증분과 20초 가동 창을 적용하므로 작업공간 안의 준비 자세 근처에서 시작한다.
+`--ready-pose`는 실측 자세에서 관절 경로를 샘플링해 TCP 제한과 MuJoCo 모델의 이동 링크·작업판 접촉을 검사한다. 실물 여유는 현장에서 따로 확인한다. Week9 전송 확인 후 다음 증분을 이어 보내며, 축별 누적 목표는 실측보다 최대 `0.012 rad` 앞설 수 있다. 기존 진단 속도 `0.10 rad/s`와 20초 가동 창을 적용하므로 작업공간 안의 준비 자세 근처에서 시작한다.
 
 ```bash
 # Jetson — 기존 arm_io 하나를 종료한 뒤, source_code에서
-python3 -B -m pick_place_sac.arm_io_feedback --diagnostic --action-session
+python3 -B -m pick_place_sac.arm_io_feedback --diagnostic --action-session --ready-pose
 
 # PC — source_code에서 실측 자세 기반 경로 검사
 python3 -B -m pick_place_sac.robot_action_diagnostic --live --ready-pose

@@ -25,6 +25,7 @@ WRIST_ROLL_STEP_MAX_RAD = .032
 WRIST_ROLL_INDEX = JOINT_NAMES.index("wrist_roll")
 SPEED_RAD_S = .10
 TRACK_TOL_RAD = .004
+READY_LEAD_RAD = STEP_RAD + TRACK_TOL_RAD  # Previous settled error plus one diagnostic step.
 ACK_TOL_RAD = .002
 ARM_TIMEOUT_S = 20.
 POLICY_TRIAL_S = 30.  # Official pick-and-place trial duration.
@@ -101,17 +102,20 @@ def target_errors(goal, measured, applied):
     return np.abs(np.asarray(goal) - applied), np.abs(np.asarray(measured) - applied)
 
 
-def validate_goal(goal, measured, applied, profile):
+def validate_goal(goal, measured, applied, profile, *, ready_pose=False):
     """Check the complete target against the same limits on PC and Jetson."""
     goal, measured, applied = [np.asarray(value, dtype=float) for value in (goal, measured, applied)]
     for joints in (goal, measured, applied):
         validate_pose(joints, profile)
-    if np.max(np.abs(measured - applied)) > TRACK_TOL_RAD:
+    if ready_pose:
+        if np.max(np.abs(goal - measured)) > READY_LEAD_RAD + 1e-10:
+            raise ValueError("ready_pose_target_lead_limit")
+    elif np.max(np.abs(measured - applied)) > TRACK_TOL_RAD:
         raise ValueError("robot_not_at_applied_target")
     delta = np.abs(goal - applied)
     other_axes = np.arange(len(JOINT_NAMES)) != WRIST_ROLL_INDEX
     roll_only = np.all(delta[other_axes] <= 1e-10)
-    step_limit = WRIST_ROLL_STEP_MAX_RAD if roll_only else STEP_RAD
+    step_limit = WRIST_ROLL_STEP_MAX_RAD if roll_only and not ready_pose else STEP_RAD
     if np.max(delta) > step_limit + 1e-10:
         raise ValueError("diagnostic_step_limit")
     grip_low, grip_high = profile.control["gripper_target_rad"]
