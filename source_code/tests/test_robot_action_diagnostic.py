@@ -19,7 +19,7 @@ from pick_place_sac.diagnostic_protocol import (
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.robot_action_diagnostic import Feedback, RosDiagnostic, plan_action, run_once, run_sequence
 from pick_place_sac.ros_policy_candidate import run_stream
-from pick_place_sac.real_robot_ik import tcp_pose
+from pick_place_sac.real_robot_ik import ARM_TARGET_LEAD_RAD, tcp_pose
 
 
 Q = np.array([0., -.7671, 1.5153, 0., 0., .2])
@@ -633,7 +633,12 @@ class RobotActionDiagnosticTests(unittest.TestCase):
                     self.assertTrue(result["torque_off_confirmed"])
                     for row in rows[:-1]:
                         error = np.abs(np.asarray(row["goal_rad"][:3]) - row["measured_rad"][:3])
-                        self.assertTrue(np.all(error <= .35 * .04 + 1e-10), row)
+                        self.assertTrue(np.all(error <= ARM_TARGET_LEAD_RAD + 1e-10), row)
+                    first = rows[0]
+                    self.assertAlmostEqual(first["requested_tcp_xyz_m"][0] - first["tcp_xyz_m"][0], .00128)
+                    self.assertGreater(first["goal_tcp_xyz_m"][0] - first["tcp_xyz_m"][0], .0006)
+                    arm_writes = np.asarray([start, *(q for q, _, _ in writes)])[:, :3]
+                    self.assertTrue(np.all(np.abs(np.diff(arm_writes, axis=0)) <= .35 / config.control_hz + 1e-10))
                 elif fault == "frozen_xyz":
                     self.assertEqual(result["reason"], "policy_tracking_error_persistent", result)
                     self.assertTrue(result["torque_off_confirmed"])

@@ -14,7 +14,7 @@ import mujoco
 import numpy as np
 
 from pick_place_sac.action_mapping import action_steps
-from pick_place_sac.real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, preview_target, tcp_kinematics
+from pick_place_sac.real_robot_ik import ARM_TARGET_LEAD_RAD, DRIVER_SPEED_LIMITS_RAD_S, preview_target, tcp_kinematics
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.ros_policy_candidate import CANDIDATE_TOPIC, CUBE_TOPIC, CandidateLoop, PERIOD_NS, live, replay
 from pick_place_sac.sensor36 import make_env
@@ -307,7 +307,7 @@ class CandidateLoopTest(unittest.TestCase):
                     self.assertAlmostEqual(rows[1]["goal_rad"][3], .016)
                     self.assertEqual(rows[2]["action"][:3], [.1, 0., 0.])
                     self.assertTrue(np.all(np.abs(rows[2]["goal_rad"][:3] - Q[:3])
-                                           <= DRIVER_SPEED_LIMITS_RAD_S[:3] * .04 + 1e-10))
+                                           <= ARM_TARGET_LEAD_RAD + 1e-10))
                 node.create_publisher.assert_not_called()
                 node.create_client.assert_not_called()
 

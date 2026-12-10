@@ -19,7 +19,7 @@ from .diagnostic_protocol import (
 from .observation import CubeDetection
 from .policy_adapter import PolicyRobotDryRun
 from .real_robot_feedback import FeedbackFrame, MAX_CLOCK_LEAD_NS, NS_PER_SECOND, positive_ns, read_jsonl, vector
-from .real_robot_ik import preview_target, tcp_pose
+from .real_robot_ik import ARM_TARGET_LEAD_RAD, preview_target, tcp_pose
 from .record_robot_feedback import (
     APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, MAX_TARGET_AGE_NS, joint_message_record, ordered_values,
 )
@@ -358,7 +358,8 @@ def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL
             goal = preview.targets_rad
             if goal is None:
                 raise ValueError(preview.reason)
-            validate_policy_goal(goal, measured, prior, profile)
+            arm_lead = ARM_TARGET_LEAD_RAD if np.any(action[:3]) else None
+            validate_policy_goal(goal, measured, prior, profile, arm_lead=arm_lead)
             if execute:
                 io.send_target(goal.tolist(), ticket)
                 last_ticket = ticket
@@ -368,6 +369,9 @@ def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL
             steps += 1
             emit(dict(step=steps, hardware_output=execute, action=action.tolist(), goal_rad=goal.tolist(),
                       measured_rad=measured.tolist(), applied_rad=prior.tolist(), tcp_xyz_m=xyz.tolist(),
+                      requested_tcp_xyz_m=preview.requested_tcp_xyz_m.tolist(),
+                      goal_tcp_xyz_m=preview.solved_tcp_xyz_m.tolist(),
+                      applied_tcp_xyz_m=tcp_pose(prior)[0].tolist(),
                       tracking_error_rad=np.abs(prior - measured).tolist(), joint_age_ms=(now - joint.arrival) * 1000.))
         if not steps:
             raise ValueError("no_policy_actions_executed")

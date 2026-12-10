@@ -120,12 +120,17 @@ def validate_goal(goal, measured, applied, profile):
     validate_pose((measured + goal) * .5, profile)
 
 
-def validate_policy_goal(goal, measured, applied, profile):
+def validate_policy_goal(goal, measured, applied, profile, *, arm_lead=None):
     goal, measured, applied = [np.asarray(value, dtype=float) for value in (goal, measured, applied)]
     for joints in (goal, measured, applied, (measured + goal) * .5, (applied + goal) * .5):
         validate_pose(joints, profile)
     _, steps = action_steps(profile.control, PERIOD_S)
-    if np.any(np.abs(goal - applied) > np.minimum(steps, DRIVER_SPEED_LIMITS_RAD_S * PERIOD_S) + 1e-10):
+    delta = np.abs(goal - applied)
+    maximum = np.minimum(steps, DRIVER_SPEED_LIMITS_RAD_S * PERIOD_S)
+    if arm_lead is not None:
+        delta[:3] = np.abs(goal[:3] - measured[:3])
+        maximum[:3] = np.minimum(steps[:3], arm_lead)
+    if np.any(delta > maximum + 1e-10):
         raise ValueError("policy_step_limit")
     grip_low, grip_high = profile.control["gripper_target_rad"]
     if not min(grip_low, applied[-1]) <= goal[-1] <= max(grip_high, applied[-1]):

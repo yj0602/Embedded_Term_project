@@ -6,13 +6,14 @@ from uuid import uuid4
 
 import numpy as np
 
+from .action_mapping import action_steps, rate_limited_targets
 from .diagnostic_protocol import (
     ACK_TOL_RAD, ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, FEEDBACK_TIMEOUT_S, HEARTBEAT_TIMEOUT_S, TICKET_TIMEOUT_S,
-    ENTRY_X_MIN_M, POLICY_TRIAL_S, TRACK_TOL_RAD,
+    ENTRY_X_MIN_M, PERIOD_S, POLICY_TRIAL_S, TRACK_TOL_RAD,
     HEARTBEAT_TOPIC, STATUS_TOPIC, TARGET_TOPIC, target_errors, validate_entry_goal, validate_goal,
     validate_policy_goal, validate_pose,
 )
-from .real_robot_ik import tcp_pose
+from .real_robot_ik import ARM_TARGET_LEAD_RAD, tcp_pose
 from .record_robot_feedback import JOINT_NAMES
 
 
@@ -38,7 +39,10 @@ class DiagnosticArmMixin:
         if policy_control:
             self._encoder_tick = 2. * np.pi / config.ticks_per_rev
             speed = np.array([config.max_vel_rad_s[name] for name in JOINT_NAMES])
-            self._tracking_lag = speed * (1. / config.publish_hz + 1. / config.control_hz) + self._encoder_tick
+            travel = speed * (1. / config.publish_hz + 1. / config.control_hz)
+            self._tracking_lag = travel + self._encoder_tick
+            _, steps = action_steps(profile.control, PERIOD_S)
+            self._arm_target_lead = np.minimum.reduce((travel[:3], steps[:3], ARM_TARGET_LEAD_RAD))
         if policy_control or workspace_entry:
             bus.check_target = self._check_driver_target
         self._diag_armed_at = None
@@ -258,7 +262,14 @@ class DiagnosticArmMixin:
             goal = np.asarray(message.position, dtype=float)
             if self._policy_control:
                 _, prior = issued
-                validate_policy_goal(goal, self._measured, prior, self._diag_profile)
+                validate_pose(goal, self._diag_profile)
+                # Bound a delayed goal against the newest local encoders before Week9 interpolates it.
+                if np.any(np.abs(goal[:3] - self._measured[:3]) > self._arm_target_lead):
+                    self._check_driver_target(goal, self._bus._sent_positions(goal))
+                    goal = goal.copy()
+                    goal[:3] = rate_limited_targets(self._measured[:3], goal[:3], self._arm_target_lead, uniform=True)
+                    message.position = goal.tolist()
+                validate_policy_goal(goal, self._measured, prior, self._diag_profile, arm_lead=self._arm_target_lead)
                 validate_pose((np.asarray(self._commanded) + goal) * .5, self._diag_profile)
             else:
                 prior = self._bus._sent_positions(self._commanded)

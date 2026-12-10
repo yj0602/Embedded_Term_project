@@ -19,6 +19,8 @@ LINK_ORIGINS = (
 )
 # Software limits in the distributed week10 driver. Physical limits still need calibration.
 DRIVER_SPEED_LIMITS_RAD_S = np.array([0.35, 0.35, 0.35, 0.45, 0.55, 0.60])
+# One Week9 encoder interval plus one interpolation interval, before encoder rounding.
+ARM_TARGET_LEAD_RAD = DRIVER_SPEED_LIMITS_RAD_S[:3] * (1. / 20. + 1. / 30.)
 
 
 def transform_xyz_rpy(xyz, rpy):
@@ -142,12 +144,11 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
     if not command.accepted:
         return TargetPreview(None, requested, None, residual, 0., command.reason)
     step = np.minimum(joint_step, DRIVER_SPEED_LIMITS_RAD_S * period_s)
-    desired = command.targets_rad
+    targets = rate_limited_targets(previous_target, command.targets_rad, step, uniform=uniform_rate_limit)
     if measured_joints is not None and np.any(action[:3]):
-        # Scale the coupled arm motion together and keep it within one step of the encoders.
-        desired = desired.copy()
-        desired[:3] = rate_limited_targets(reference[:3], desired[:3], step[:3], uniform=True)
-    targets = rate_limited_targets(previous_target, desired, step, uniform=uniform_rate_limit)
+        # Preserve the coupled IK direction. Week9 limits the actual speed of this move.
+        targets[:3] = rate_limited_targets(reference[:3], command.targets_rad[:3],
+                                           np.minimum(joint_step[:3], ARM_TARGET_LEAD_RAD), uniform=True)
     solved = tcp_kinematics(targets)[0]
     if np.any(solved < workspace_low) or np.any(solved > workspace_high):
         return TargetPreview(None, requested, None, residual, command.motion_scale, "solved_tcp_outside_workspace")

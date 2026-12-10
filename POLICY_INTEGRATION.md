@@ -66,6 +66,8 @@ action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 
 실물 스트림의 적용 목표는 Jetson 상태 메시지에 담긴 토큰 기준값을 쓴다. 새 명령 수락으로 Jetson의 로컬 watchdog을 갱신한다. 작업공간 밖의 실측 자세에서는 목표를 발행하지 않는다. 학습 YAML과 동일한 작업공간 안에서 시작한다.
 
+실물 XYZ의 팔 관절 목표는 수신·보간 간격을 기준으로 실측보다 앞서는 양을 제한한다. 실제 전송 속도는 Week9 드라이버가 제어한다.
+
 정책 없이 Action을 직접 넣는 실물 진단은 `pick_place_sac.robot_action_diagnostic`에서 진행한다. 진단 전용 Jetson 드라이버가 `/robot/diagnostic_joint_targets`의 1회 목표를 처리한다. 앞뒤 상태 확인과 승인 절차는 [실물 진단 절차](REAL_ROBOT_CHECKLIST.md#6-정책-없는-ros-2-단일-action-진단)에 있다.
 
 `pick_place_sac.ros_policy_candidate`는 40 ms Sensor36 정책 묶음을 사용한다. `/real/joint_states`와 `/robot/applied_joint_targets`는 `sensor_msgs/msg/JointState`, `/pickplace/cube`는 `std_msgs/msg/String`이다. 관절 위치와 같은 샘플에서 `base_link` TCP를 계산한다. `--publish-candidates`로 선택하는 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 후보 토픽이다. 기본 출력은 표준 출력의 JSONL이다.
