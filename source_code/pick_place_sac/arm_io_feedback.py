@@ -117,12 +117,15 @@ def main(args=None):
     modes.add_argument("--diagnostic", action="store_true", help="Use the guarded one-shot diagnostic topics")
     modes.add_argument("--policy-control", action="store_true", help="Accept guarded 40 ms policy targets")
     parser.add_argument("--action-session", action="store_true", help="Allow sequential targets in one diagnostic session")
+    parser.add_argument("--workspace-entry", action="store_true", help="Allow bounded inward diagnostic steps")
     parser.add_argument("--diagnostic-control", type=Path, help="Control YAML shared with the diagnostic client")
     options, ros_args = parser.parse_known_args(args)
     if options.diagnostic_control is not None and not (options.diagnostic or options.policy_control):
         parser.error("--diagnostic-control requires --diagnostic or --policy-control")
     if options.action_session and not options.diagnostic:
         parser.error("--action-session requires --diagnostic")
+    if options.workspace_entry and not options.action_session:
+        parser.error("--workspace-entry requires --diagnostic --action-session")
 
     import rclpy
     from ament_index_python.packages import get_package_share_directory
@@ -145,6 +148,7 @@ def main(args=None):
         kwargs["profile"] = Profile.load(options.diagnostic_control or DEFAULT_CONTROL)
         kwargs["action_session"] = options.action_session
         kwargs["policy_control"] = options.policy_control
+        kwargs["workspace_entry"] = options.workspace_entry
     rclpy.init(args=ros_args)
     bus = node = None
     try:

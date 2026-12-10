@@ -176,6 +176,8 @@ python3 -B -m pick_place_sac.robot_action_diagnostic --live --action-sequence ac
 
 6절의 빈손·팔 지지·작업공간 점검과 ROS 설정을 적용한다. 두 장비의 `source_code`에서 실행한다.
 
+정책 번들의 훈련 작업공간은 X 180–420mm, Y −120–120mm, Z 6–120mm이다. 실측 `base_link` TCP가 `[160.00, -41.30, 57.41]`mm이면 먼저 아래의 작업공간 진입 절차를 사용한다. 토크를 켜기 전에 관절 영점·부호와 TCP 좌표계를 확인한다. 비교 기준인 [시뮬레이션 준비 자세](source_code/pick_place_config.yaml#L20)의 FK는 약 `[225, 0, 15]`mm다.
+
 ```bash
 # Jetson. 기존 드라이버를 종료한 뒤 시작
 python3 -B -m pick_place_sac.arm_io_feedback --policy-control
@@ -203,4 +205,26 @@ Action 순서는 XYZ, Wrist Roll, Wrist Flex, 그리퍼다. 그리퍼 `+1`은 �
 
 SAC 번들과 큐브 검출기가 준비되면 PC에서 입력만 `stream --bundle policies/sensor36_final`로 바꾼다. 첫 Action에는 유효한 큐브 검출과 관절 속도가 필요하다. 발행 전에는 같은 명령을 Dry-run으로 확인한다. 다른 번들을 쓰면 Jetson에도 같은 제어 YAML을 배치하고 드라이버의 `--diagnostic-control <번들의 policy_control.yaml>`로 지정한다.
 
+PC가 유일한 보호 드라이버의 `armed` 상태를 확인한 뒤 시작에 실패하면 토크 해제를 요청하고 Jetson의 확인 결과를 출력한다. PC가 ROS 연결이나 드라이버 상태 자체를 확인할 수 없으면 Jetson 터미널에서 `disarmed` 또는 `stop_unconfirmed` 상태를 직접 확인한다.
+
 PC는 마지막 실제 관측을 40 ms 주기에서 재사용할 수 있다. Jetson은 Week9의 20 Hz 관측, 30 Hz 보간, 속도·가속 레지스터 3000/30을 사용한다. 관절 속도는 Week9 설정과 학습에 사용한 상한 중 작은 값으로 제한한다. 진단용 0.008 rad 증분과 0.10 rad/s는 정책 모드에서 사용하지 않는다. 추종 감시의 축별 기준은 해당 속도로 관측 한 주기와 보간 한 주기 동안 움직일 수 있는 각도에 엔코더 한 틱을 더한 값이다. 로컬에서 새 엔코더 값이 들어올 때만 누적 오차를 평가한다.
+
+### 작업공간 진입
+
+X만 정책 하한보다 작고 150mm 이상일 때 사용할 수 있다. 150mm는 Week12의 시뮬레이션 EEF X 하한을 차용한 진입 제한이다. 실물 경로는 빈손으로 확보하고 TCP뿐 아니라 팔 링크 전체와 주변 장비의 여유를 확인한다. 아래 Dry-run은 첫 증분과 TCP 목표를 보여 준다. 실물에서는 X가 증가하고 TCP가 내려가지 않는 단일 팔 관절 증분을 보낸 뒤 추종을 확인한다. TCP의 Y와 높이는 기존 한계 안에서 움직일 수 있으므로 전체 경로의 여유가 필요하다. 손목·그리퍼 자세를 유지하고, 실측 FK가 정책 범위에 들어오면 토크를 해제한다. 진입 실패 시 마지막 측정값과 Jetson 상태를 확인한다.
+
+```bash
+# Jetson — 기존 드라이버를 종료한 뒤 시작
+python3 -B -m pick_place_sac.arm_io_feedback --diagnostic --action-session --workspace-entry
+
+# PC — 첫 증분 확인
+python3 -B -m pick_place_sac.robot_action_diagnostic --live --workspace-entry
+
+# Jetson 별도 터미널 — 담당자가 실제 경로를 확인하고 승인한 뒤 토크 ON
+ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: true}'
+
+# PC — 진입 후 torque_off_confirmed 확인
+python3 -B -m pick_place_sac.robot_action_diagnostic --live --workspace-entry --execute
+```
+
+토크 해제 후 자세가 작업공간 안에 남아 있는지 다시 읽는다. 그 뒤 Jetson을 `--policy-control`로 시작하고 정책 Dry-run을 확인한다.

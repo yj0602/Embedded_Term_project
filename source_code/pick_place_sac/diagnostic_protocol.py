@@ -20,6 +20,7 @@ DRIVER_NAME = "arm_io"
 DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_final/policy_control.yaml"
 PERIOD_S = .04
 STEP_RAD = .008
+ENTRY_X_MIN_M = .15  # Week12 simulated EEF lower X; field clearance is required separately.
 WRIST_ROLL_STEP_MAX_RAD = .032
 WRIST_ROLL_INDEX = JOINT_NAMES.index("wrist_roll")
 SPEED_RAD_S = .10
@@ -57,15 +58,41 @@ class Profile:
         return cls(control, limits[:, 0], limits[:, 1], workspace, digest)
 
 
-def validate_pose(joints, profile):
+def validate_pose(joints, profile, *, entry_x_min=None):
     joints = np.asarray(joints, dtype=float)
     if joints.shape != (6,) or not np.isfinite(joints).all():
         raise ValueError("invalid_joint_vector")
     if np.any(joints < profile.low) or np.any(joints > profile.high):
         raise ValueError("diagnostic_joint_limit")
     tcp, _ = tcp_pose(joints)
-    if np.any(tcp < profile.workspace[:, 0]) or np.any(tcp > profile.workspace[:, 1]):
-        raise ValueError("diagnostic_tcp_workspace")
+    bounds = profile.workspace.copy()
+    if entry_x_min is not None:
+        bounds[0, 0] = entry_x_min
+    if np.any(tcp < bounds[:, 0]) or np.any(tcp > bounds[:, 1]):
+        raise ValueError(f"diagnostic_tcp_workspace: tcp_m={tcp.round(6).tolist()}, "
+                         f"bounds_m={bounds.tolist()}")
+    return tcp
+
+
+def validate_entry_goal(goal, measured, applied, profile):
+    """Allow only a small inward motion of one arm joint, with wrist and jaw held."""
+    measured_tcp = validate_pose(measured, profile, entry_x_min=ENTRY_X_MIN_M)
+    start = validate_pose(applied, profile, entry_x_min=ENTRY_X_MIN_M)
+    if measured_tcp[0] >= profile.workspace[0, 0]:
+        raise ValueError("workspace_entry_already_inside")
+    if np.max(np.abs(np.asarray(measured) - applied)) > TRACK_TOL_RAD:
+        raise ValueError("robot_not_at_applied_target")
+    delta = np.asarray(goal) - applied
+    if (np.count_nonzero(np.abs(delta) > 1e-10) != 1 or np.any(np.abs(delta[3:]) > 1e-10)
+            or np.max(np.abs(delta)) > STEP_RAD + 1e-10):
+        raise ValueError("workspace_entry_joint_step")
+    end = validate_pose(goal, profile, entry_x_min=start[0])
+    if end[0] <= max(start[0], measured_tcp[0]) + 1e-10:
+        raise ValueError("workspace_entry_not_inward")
+    middle = validate_pose(np.asarray(applied) + .5 * delta, profile, entry_x_min=start[0])
+    if min(middle[2], end[2]) < start[2] - 1e-10:
+        raise ValueError("workspace_entry_descends")
+    return end
 
 
 def target_errors(goal, measured, applied):

@@ -12,6 +12,10 @@ Jetson의 `--diagnostic --action-session`은 같은 토픽으로 한 세션에 �
 
 최종 정책의 `arm_io_feedback --policy-control`은 같은 목표 토픽과 토크 서비스를 사용한다. 상태의 `policy_control`과 `applied_rad`는 정책 모드와 해당 토큰 발급 시 실제 전송된 관절 목표를 나타낸다. PC는 40 ms 타이머에서 최신 실측과 전송 목표로 Action을 계산한다. Jetson은 발급 순서가 지난 토큰을 거부하고 새 목표가 끊기면 로컬 watchdog으로 토크를 해제한다.
 
+정책 실행은 토큰에 연결된 `applied_rad`를 시작과 실행에 모두 사용한다. 별도 heartbeat는 단발·순차 진단에서 사용한다. `/robot/applied_joint_targets`는 기록·후보 및 Dry-run용으로 계속 제공한다.
+
+`--diagnostic --action-session --workspace-entry`는 작업공간 진입용 진단 모드다. 같은 토픽과 토큰을 사용하며 상태의 `workspace_entry`로 양쪽 모드를 확인한다. 정책 실행 전에 작업자가 빈손 경로를 확인하고 별도 회차로 실행한다.
+
 A의 학습 실험도 같은 배열 계약을 사용한다. 동봉된 기존 Dry-run 아카이브와 기본 환경은 기존 제어 프로필을 사용한다. 새 실험 아카이브는 함께 저장된 `policy_control.yaml`과 `run.json`의 실제 유효 증분·주기·지연을 사용한다. 새 아카이브의 Dry-run 및 평가는 설정 해시를 대조한다. C의 실측 주기와 지연은 아직 입력되지 않았다. [실험용 설정과 검증](RL_TRAINING.md)
 
 C의 `real_robot_dry_run`과 MuJoCo는 원본 YAML에서 제어 주기별 유효 증분을 계산한다. `timing.rate_reference_period_s`가 없는 기존 프로필은 YAML의 스텝당 증분을 그대로 사용한다.

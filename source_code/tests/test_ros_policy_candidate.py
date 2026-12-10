@@ -1,7 +1,11 @@
 import json
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 from pathlib import Path
+import runpy
 import sys
+from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -246,6 +250,53 @@ class CandidateLoopTest(unittest.TestCase):
             ros.ok.side_effect = [True, False, True]
             live(CandidateLoop(BUNDLE), duration=1., publish_candidates=False)
             node.create_publisher.assert_not_called()
+
+    def test_stream_cli_runs_direct_and_sac_dry_run(self):
+        module = "pick_place_sac.ros_policy_candidate"
+        for use_bundle in (False, True):
+            with self.subTest(bundle=use_bundle), TemporaryDirectory() as directory:
+                actions_path = Path(directory) / "actions.json"
+                actions_path.write_text(json.dumps([TEST_ACTION]), encoding="utf-8")
+                arguments = ["--bundle", str(BUNDLE)] if use_bundle else ["--actions", str(actions_path)]
+                subscribers = {}
+                node = Mock()
+                node.create_subscription.side_effect = lambda _, topic, cb, _qos: subscribers.update({topic: cb})
+                node.get_clock.return_value.now.side_effect = lambda: SimpleNamespace(nanoseconds=time.time_ns())
+                ros = Mock()
+                ros.create_node.return_value = node
+
+                def deliver(_node, timeout_sec):
+                    now = time.time_ns()
+                    sec, nanosec = divmod(now, 10**9)
+                    message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec)),
+                                              name=JOINT_NAMES, position=Q, velocity=np.zeros(6), effort=[])
+                    subscribers[JOINT_TOPIC](message)
+                    if use_bundle:
+                        subscribers[CUBE_TOPIC](SimpleNamespace(data=json.dumps(cube(now))))
+                    time.sleep(timeout_sec)
+
+                ros.spin_once.side_effect = deliver
+                fake_modules = {
+                    "rclpy": ros,
+                    "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=1)),
+                    "rclpy.signals": SimpleNamespace(SignalHandlerOptions=SimpleNamespace(NO=0)),
+                    "sensor_msgs.msg": SimpleNamespace(JointState=object),
+                    "std_msgs.msg": SimpleNamespace(Header=object, String=object),
+                    "std_srvs.srv": SimpleNamespace(SetBool=object),
+                }
+                output = StringIO()
+                with patch.dict(sys.modules, fake_modules), redirect_stdout(output):
+                    sys.modules.pop(module, None)
+                    with patch.object(sys, "argv", [module, "stream", "--duration", ".2", *arguments]):
+                        with self.assertRaises(SystemExit) as exit_status:
+                            runpy.run_module(module, run_name="__main__")
+                self.assertEqual(exit_status.exception.code, 0)
+                rows = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertGreater(rows[-1]["steps"], 0)
+                self.assertEqual(rows[-1]["commands_sent"], 0)
+                self.assertTrue(all(row["hardware_output"] is False for row in rows[:-1]))
+                node.create_publisher.assert_not_called()
+                node.create_client.assert_not_called()
 
 
 if __name__ == "__main__":

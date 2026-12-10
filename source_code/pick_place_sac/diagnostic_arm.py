@@ -8,16 +8,18 @@ import numpy as np
 
 from .diagnostic_protocol import (
     ACK_TOL_RAD, ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, FEEDBACK_TIMEOUT_S, HEARTBEAT_TIMEOUT_S, TICKET_TIMEOUT_S,
-    POLICY_TRIAL_S, TRACK_TOL_RAD,
-    HEARTBEAT_TOPIC, STATUS_TOPIC, TARGET_TOPIC, target_errors, validate_goal, validate_policy_goal, validate_pose,
+    ENTRY_X_MIN_M, POLICY_TRIAL_S, TRACK_TOL_RAD,
+    HEARTBEAT_TOPIC, STATUS_TOPIC, TARGET_TOPIC, target_errors, validate_entry_goal, validate_goal,
+    validate_policy_goal, validate_pose,
 )
+from .real_robot_ik import tcp_pose
 from .record_robot_feedback import JOINT_NAMES
 
 
 class DiagnosticArmMixin:
     """Reuse the course driver while guarding its diagnostic-only input."""
 
-    def __init__(self, bus, config, *, profile, action_session=False, policy_control=False):
+    def __init__(self, bus, config, *, profile, action_session=False, policy_control=False, workspace_entry=False):
         from rclpy.clock import Clock, ClockType
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Header, String
@@ -31,10 +33,13 @@ class DiagnosticArmMixin:
         self._diag_profile = profile
         self._diag_action_session = action_session
         self._policy_control = policy_control
+        self._workspace_entry = workspace_entry
+        self._entry_x_floor = self._entry_z_floor = None
         if policy_control:
             self._encoder_tick = 2. * np.pi / config.ticks_per_rev
             speed = np.array([config.max_vel_rad_s[name] for name in JOINT_NAMES])
             self._tracking_lag = speed * (1. / config.publish_hz + 1. / config.control_hz) + self._encoder_tick
+        if policy_control or workspace_entry:
             bus.check_target = self._check_driver_target
         self._diag_armed_at = None
         self._diag_session = None
@@ -44,11 +49,13 @@ class DiagnosticArmMixin:
         self._diag_accepted_ticket = None
         self._diag_state, self._diag_reason = "stop_unconfirmed", "startup"
         self._diag_string = String
-        for topic in (STATUS_TOPIC, HEARTBEAT_TOPIC, TARGET_TOPIC):
+        topics = (STATUS_TOPIC, TARGET_TOPIC) if policy_control else (STATUS_TOPIC, TARGET_TOPIC, HEARTBEAT_TOPIC)
+        for topic in topics:
             if self.resolve_topic_name(topic) != topic:
                 raise ValueError(f"Diagnostic topic cannot be remapped: {topic}")
         self._diag_status = self.create_publisher(String, STATUS_TOPIC, 1)
-        self.create_subscription(Header, HEARTBEAT_TOPIC, self._on_diagnostic_heartbeat, 1)
+        if not policy_control:
+            self.create_subscription(Header, HEARTBEAT_TOPIC, self._on_diagnostic_heartbeat, 1)
         self.create_subscription(JointState, TARGET_TOPIC, self._on_diagnostic_target, 1)
         self._verify_stop("startup")
 
@@ -95,7 +102,10 @@ class DiagnosticArmMixin:
             response.message = "Diagnostic arming requires confirmed torque OFF and fresh joint feedback"
             return response
         try:
-            validate_pose(self._measured, self._diag_profile)
+            tcp = validate_pose(self._measured, self._diag_profile,
+                                entry_x_min=ENTRY_X_MIN_M if self._workspace_entry else None)
+            if self._workspace_entry and tcp[0] >= self._diag_profile.workspace[0, 0]:
+                raise ValueError("workspace_entry_already_inside")
         except ValueError as exc:
             response.success = False
             response.message = str(exc)
@@ -104,6 +114,15 @@ class DiagnosticArmMixin:
         if not response.success:
             self._stop_diagnostic("torque_enable_failed")
             return response
+        if self._workspace_entry:
+            try:
+                tcp = validate_pose(self._measured, self._diag_profile, entry_x_min=ENTRY_X_MIN_M)
+            except ValueError as exc:
+                self._stop_diagnostic(str(exc))
+                response.success, response.message = False, str(exc)
+                return response
+            self._entry_x_floor = min(tcp[0], self._diag_profile.workspace[0, 0])
+            self._entry_z_floor = tcp[2]
         self._diag_armed_at = time.monotonic()
         self._diag_session = uuid4().hex
         self._diag_tickets.clear()
@@ -140,7 +159,11 @@ class DiagnosticArmMixin:
         if not self._read_fresh(now):
             return "joint_feedback_timeout"
         try:
-            validate_pose(self._measured, self._diag_profile)
+            tcp = validate_pose(self._measured, self._diag_profile, entry_x_min=self._entry_x_floor)
+            if self._workspace_entry and tcp[2] < self._entry_z_floor - 1e-10:
+                return "workspace_entry_descends"
+            if self._workspace_entry and tcp[0] >= self._diag_profile.workspace[0, 0]:
+                self._entry_x_floor = self._diag_profile.workspace[0, 0]
         except ValueError as exc:
             return str(exc)
         if self._bus.write_failed:
@@ -182,8 +205,19 @@ class DiagnosticArmMixin:
         return None
 
     def _check_driver_target(self, raw, sent):
-        validate_pose(raw, self._diag_profile)
-        validate_pose(sent, self._diag_profile)
+        if self._workspace_entry:
+            previous = self._commanded
+            previous_sent = self._bus._sent_positions(previous)
+            # Initial interpolation may still be outside. Each raw and encoded write
+            # must move inward or hold, including writes between two incoming goals.
+            for candidate, prior in ((raw, previous), (sent, previous_sent)):
+                start = tcp_pose(prior)[0]
+                tcp = validate_pose(candidate, self._diag_profile, entry_x_min=start[0])
+                if tcp[2] < start[2] - 1e-10:
+                    raise ValueError("workspace_entry_descends")
+        else:
+            validate_pose(raw, self._diag_profile)
+            validate_pose(sent, self._diag_profile)
         if any(not self._config.limit_rad[name][0] <= min(a, b)
                or max(a, b) > self._config.limit_rad[name][1]
                for name, a, b in zip(JOINT_NAMES, raw, sent, strict=True)):
@@ -216,7 +250,14 @@ class DiagnosticArmMixin:
                 validate_pose((np.asarray(self._commanded) + goal) * .5, self._diag_profile)
             else:
                 prior = self._bus._sent_positions(self._commanded)
-                validate_goal(goal, self._measured, prior, self._diag_profile)
+                if self._workspace_entry:
+                    validate_entry_goal(goal, self._measured, prior, self._diag_profile)
+                    goal = np.asarray(self._bus._sent_positions(goal))
+                    validate_entry_goal(goal, self._measured, prior, self._diag_profile)
+                    # Keep the other axes at exactly the preceding encoder targets.
+                    message.position = goal.tolist()
+                else:
+                    validate_goal(goal, self._measured, prior, self._diag_profile)
             sent_goal = self._bus._sent_positions(goal)
             self._check_driver_target(goal, sent_goal)
         except (TypeError, ValueError) as exc:
@@ -268,7 +309,7 @@ class DiagnosticArmMixin:
             state=self._diag_state, reason=self._diag_reason, stamp_ns=now_ns,
             session=self._diag_session, ticket=ticket, accepted_ticket=self._diag_accepted_ticket,
             action_session=self._diag_action_session, ready_for_target=self._ready_for_target(),
-            policy_control=self._policy_control, applied_rad=applied,
+            policy_control=self._policy_control, workspace_entry=self._workspace_entry, applied_rad=applied,
             control_sha256=self._diag_profile.digest,
         ))))
 

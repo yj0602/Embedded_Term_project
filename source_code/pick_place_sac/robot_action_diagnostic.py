@@ -10,9 +10,9 @@ import numpy as np
 
 from .action_mapping import action_steps, rate_limited_targets, validate_action
 from .diagnostic_protocol import (
-    ACK_TOL_RAD, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, DRIVER_NAME, FEEDBACK_TIMEOUT_S, HEARTBEAT_PERIOD_S,
+    ACK_TOL_RAD, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, DRIVER_NAME, ENTRY_X_MIN_M, FEEDBACK_TIMEOUT_S, HEARTBEAT_PERIOD_S,
     HEARTBEAT_TOPIC, PERIOD_S, STATUS_TOPIC, STEP_RAD, TARGET_TOPIC, TRACK_TOL_RAD, Profile,
-    WRIST_ROLL_INDEX, WRIST_ROLL_STEP_MAX_RAD, target_errors, validate_goal,
+    WRIST_ROLL_INDEX, WRIST_ROLL_STEP_MAX_RAD, target_errors, validate_entry_goal, validate_goal, validate_pose,
 )
 from .real_robot_ik import preview_target, tcp_pose
 from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, joint_message_record
@@ -24,6 +24,28 @@ STOP_CONFIRM_S = 1.
 
 def plan_action(kind, values, measured, prior, profile):
     measured, prior = np.asarray(measured, dtype=float), np.asarray(prior, dtype=float)
+    if kind == "workspace_entry":
+        xyz = validate_pose(measured, profile, entry_x_min=ENTRY_X_MIN_M)
+        if xyz[0] >= profile.workspace[0, 0]:
+            raise ValueError("workspace_entry_already_inside")
+        clipped = np.clip(xyz, profile.workspace[:, 0], profile.workspace[:, 1])
+        candidates = []
+        for axis in range(3):
+            for step in (-STEP_RAD, STEP_RAD):
+                goal = prior.copy()
+                goal[axis] = np.clip(prior[axis] + step, profile.low[axis], profile.high[axis])
+                try:
+                    tcp = validate_entry_goal(goal, measured, prior, profile)
+                except ValueError:
+                    continue
+                candidates.append((np.linalg.norm(tcp - clipped), goal, tcp))
+        if not candidates:
+            raise ValueError("workspace_entry_no_safe_inward_step")
+        _, goal, tcp = min(candidates, key=lambda item: item[0])
+        return dict(test=kind, policy_action=None, joint_names=list(JOINT_NAMES), measured_rad=measured.tolist(),
+                    prior_rad=prior.tolist(), joint_target_rad=goal.tolist(),
+                    joint_delta_rad=(goal - prior).tolist(), start_tcp_xyz_m=xyz.tolist(),
+                    requested_tcp_xyz_m=clipped.tolist(), candidate_tcp_xyz_m=tcp.tolist())
     validate_goal(prior, measured, prior, profile)
     gripper_range = profile.control["gripper_target_rad"]
     step_limit = STEP_RAD
@@ -86,39 +108,54 @@ class Feedback:
     stamp: int
     arrival: float
     value: object
+    received_ns: int = 0
+    velocity: object = None
+    velocity_source: str | None = None
+
+
+def joint_velocity(position, velocity, stamp, previous, previous_stamp):
+    if velocity is not None:
+        return np.asarray(velocity), "driver"
+    if previous is not None and position is not None:
+        elapsed_ns = stamp - previous_stamp
+        if 5_000_000 <= elapsed_ns <= 150_000_000:
+            return (np.asarray(position) - previous) * (1e9 / elapsed_ns), "position_difference"
+    return None, None
 
 
 class RosDiagnostic:
-    def __init__(self, node, spin_once, execute, *, observe_joint=None):
+    def __init__(self, node, spin_once, execute, *, policy_control=False):
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Header, String
         from std_srvs.srv import SetBool
 
         self.node, self.spin_once = node, spin_once
-        self.observe_joint = observe_joint
+        self.policy_control = policy_control
         self.joint_type, self.header_type = JointState, Header
         self.latest = {}
         sensors = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
         node.create_subscription(JointState, JOINT_TOPIC, lambda msg: self.receive_joint(msg, JOINT_TOPIC), sensors)
-        node.create_subscription(JointState, APPLIED_TARGET_TOPIC,
-                                 lambda msg: self.receive_joint(msg, APPLIED_TARGET_TOPIC), 1)
+        if not (policy_control and execute):
+            node.create_subscription(JointState, APPLIED_TARGET_TOPIC,
+                                     lambda msg: self.receive_joint(msg, APPLIED_TARGET_TOPIC), 1)
         self.target_pub = self.heartbeat_pub = None
         if execute:
-            for topic in (TARGET_TOPIC, HEARTBEAT_TOPIC, STATUS_TOPIC):
+            topics = (TARGET_TOPIC, STATUS_TOPIC) if policy_control else (TARGET_TOPIC, STATUS_TOPIC, HEARTBEAT_TOPIC)
+            for topic in topics:
                 if node.resolve_topic_name(topic) != topic:
                     raise ValueError(f"Diagnostic topic cannot be remapped: {topic}")
             node.create_subscription(String, STATUS_TOPIC, self.receive_status, 1)
             self.target_pub = node.create_publisher(JointState, TARGET_TOPIC, 1)
-            self.heartbeat_pub = node.create_publisher(Header, HEARTBEAT_TOPIC, 1)
+            if not policy_control:
+                self.heartbeat_pub = node.create_publisher(Header, HEARTBEAT_TOPIC, 1)
             self.torque_client = node.create_client(SetBool, "/robot/set_torque")
             self.torque_request = SetBool.Request
 
     def receive_joint(self, message, topic):
         record = joint_message_record(message, topic, self.node.get_clock().now().nanoseconds)
-        self.cache_sample(topic, record["source_stamp_ns"], record["joint_position_rad"])
-        if self.observe_joint is not None and topic == JOINT_TOPIC:
-            self.observe_joint(record)
+        self.cache_sample(topic, record["source_stamp_ns"], record["joint_position_rad"],
+                          received_ns=record["received_ros_ns"], velocity=record["joint_velocity_rad_s"])
 
     def receive_status(self, message):
         try:
@@ -126,15 +163,19 @@ class RosDiagnostic:
             stamp = status["stamp_ns"]
         except (ValueError, KeyError, TypeError):
             return
-        self.cache_sample(STATUS_TOPIC, stamp, status)
+        self.cache_sample(STATUS_TOPIC, stamp, status, received_ns=self.node.get_clock().now().nanoseconds)
 
-    def cache_sample(self, topic, stamp, value):
+    def cache_sample(self, topic, stamp, value, *, received_ns=0, velocity=None):
         saved = self.latest.get(topic)
         # Source stamps order samples from the same publisher. Local reception
         # time bounds how long we reuse each sample across unsynchronized hosts.
         if type(stamp) is int and stamp > 0 and (
                 saved is None or stamp > saved.stamp or (stamp == saved.stamp and value is None)):
-            self.latest[topic] = Feedback(stamp, time.monotonic(), value)
+            source = None
+            if self.policy_control and topic == JOINT_TOPIC:
+                velocity, source = joint_velocity(value, velocity, stamp, None if saved is None else saved.value,
+                                                  None if saved is None else saved.stamp)
+            self.latest[topic] = Feedback(stamp, time.monotonic(), value, received_ns, velocity, source)
 
     def read(self, topic):
         sample = self.latest.get(topic)
@@ -168,12 +209,12 @@ class RosDiagnostic:
             self.torque_client.call_async(self.torque_request(data=False))
 
 
-def wait_snapshot(io, execute, profile, clock, *, action_session=False, policy_control=False):
+def wait_snapshot(io, execute, profile, clock, *, action_session=False, policy_control=False, workspace_entry=False):
     deadline = clock() + DISCOVERY_TIMEOUT_S
     while clock() < deadline:
         io.spin()
         joint = io.read(JOINT_TOPIC)
-        applied = io.read(APPLIED_TARGET_TOPIC)
+        applied = None if execute and policy_control else io.read(APPLIED_TARGET_TOPIC)
         if not execute and joint is not None:
             return joint, applied, None
         status = io.read(STATUS_TOPIC)
@@ -186,7 +227,9 @@ def wait_snapshot(io, execute, profile, clock, *, action_session=False, policy_c
             raise ValueError("driver_stop_unconfirmed")
         if bool(state.get("policy_control")) != policy_control:
             raise ValueError("PC and Jetson disagree on --policy-control mode")
-        if state.get("state") != "armed" or joint is None or applied is None:
+        if bool(state.get("workspace_entry")) != workspace_entry:
+            raise ValueError("PC and Jetson disagree on --workspace-entry mode")
+        if state.get("state") != "armed" or joint is None or (not policy_control and applied is None):
             continue
         if action_session and state.get("action_session") is not True:
             raise ValueError("Jetson driver requires --action-session")
@@ -283,13 +326,14 @@ def print_step(row):
     print(json.dumps(row, allow_nan=False), flush=True)
 
 
-def run_sequence(io, next_action, profile, *, emit=print_step, clock=time.monotonic):
+def run_sequence(io, next_action, profile, *, emit=print_step, clock=time.monotonic, workspace_entry=False):
     """Get (kind, values) from the latest measured/applied joints until the source returns None."""
     session = None
     row = None
     summary = dict(status="blocked", steps_completed=0, hardware_output=False)
     try:
-        joint, applied, state = wait_snapshot(io, True, profile, clock, action_session=True)
+        joint, applied, state = wait_snapshot(io, True, profile, clock, action_session=True,
+                                             workspace_entry=workspace_entry)
         session = state["session"]
         while (item := next_action(joint.value, applied.value)) is not None:
             plan = plan_action(*item, joint.value, applied.value, profile)
@@ -372,6 +416,12 @@ def run_live(args, kind, values, profile):
     try:
         node = rclpy.create_node("term_robot_action_diagnostic")
         io = RosDiagnostic(node, rclpy.spin_once, args.execute)
+        if kind == "workspace_entry" and args.execute:
+            def next_entry(joint, _prior):
+                tcp = validate_pose(joint, profile, entry_x_min=ENTRY_X_MIN_M)
+                return None if tcp[0] >= profile.workspace[0, 0] else (kind, values)
+
+            return run_sequence(io, next_entry, profile, workspace_entry=True)
         if kind == "action_sequence":
             if args.execute:
                 actions = iter(values)
@@ -394,7 +444,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--joint-rad", type=float, nargs=6, metavar="RAD", help="Offline measured pose in team joint order")
     source.add_argument("--live", action="store_true", help="Use fresh ROS 2 joint feedback")
-    parser.add_argument("--execute", action="store_true", help="Approve one bounded movement on a guarded Jetson driver")
+    parser.add_argument("--execute", action="store_true", help="Approve movement on the guarded Jetson driver")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--action", type=float, nargs=6, metavar="A", help="Normalized XYZ, roll, flex, gripper target")
     action.add_argument("--action-sequence", type=Path, help="JSON list of actions for one guarded session")
@@ -404,11 +454,13 @@ def main():
                         help=f"Request only Wrist Roll displacement in radians, up to ±{WRIST_ROLL_STEP_MAX_RAD}")
     action.add_argument("--wrist-flex", dest="flex", type=float, metavar="A", help="Move only the wrist-flex joint")
     action.add_argument("--gripper", choices=("open", "close"), help="Take a small step toward the selected gripper limit")
+    action.add_argument("--workspace-entry", action="store_const", const=True,
+                        help="Move inward from just below the workspace X minimum, with wrist and gripper held")
     args = parser.parse_args()
     if args.execute and not args.live:
         parser.error("--execute requires --live and the guarded Jetson driver")
     kind, values = next((name, getattr(args, name)) for name in
-                        ("action", "action_sequence", "xyz", "roll", "roll_rad", "flex", "gripper")
+                        ("action", "action_sequence", "xyz", "roll", "roll_rad", "flex", "gripper", "workspace_entry")
                         if getattr(args, name) is not None)
     try:
         profile = Profile.load(args.control)

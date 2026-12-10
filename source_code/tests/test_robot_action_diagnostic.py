@@ -19,6 +19,7 @@ from pick_place_sac.diagnostic_protocol import (
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.robot_action_diagnostic import Feedback, RosDiagnostic, plan_action, run_once, run_sequence
 from pick_place_sac.ros_policy_candidate import run_stream
+from pick_place_sac.real_robot_ik import tcp_pose
 
 
 Q = np.array([0., -.7671, 1.5153, 0., 0., .2])
@@ -234,6 +235,19 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         self.assertFalse(result["hardware_output"])
         self.assertEqual(transport.commands, 0)
 
+    def test_policy_execution_uses_status_and_one_measured_joint_stream(self):
+        node = Mock()
+        node.resolve_topic_name.side_effect = lambda topic: topic
+        io = RosDiagnostic(node, Mock(), execute=True, policy_control=True)
+        self.assertEqual([call.args[1] for call in node.create_subscription.call_args_list],
+                         [JOINT_TOPIC, STATUS_TOPIC])
+        self.assertEqual([call.args[1] for call in node.create_publisher.call_args_list], [TARGET_TOPIC])
+        io.cache_sample(JOINT_TOPIC, 1, Q)
+        io.cache_sample(JOINT_TOPIC, 50_000_001, Q + .01)
+        latest = io.read(JOINT_TOPIC)
+        self.assertEqual(latest.velocity_source, "position_difference")
+        np.testing.assert_allclose(latest.velocity, [.2] * 6)
+
     def test_approved_path_forwards_one_command_then_verifies_torque_off(self):
         self.arm()
         transport = LocalTransport(self.driver, self.clock)
@@ -401,6 +415,56 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         driver_step = course["ArmIoNode"]._control_step
         driver_step.__globals__["time"] = self.clock
         return config, AppliedTargetBus(servo, JOINT_NAMES)._sent_positions, course["ArmIoNode"]
+
+    def test_workspace_entry_uses_week09_ramp_and_stops_on_entry(self):
+        config, quantize, course = self.week09_fixture()
+        config = replace(config, max_vel_rad_s=dict.fromkeys(JOINT_NAMES, SPEED_RAD_S))
+        config.clock = self.clock
+        self.bus._sent_positions = quantize
+        driver = FakeGuardedDriver(self.bus, config, profile=self.profile,
+                                   action_session=True, workspace_entry=True)
+        start = np.asarray(quantize([.32560657, -1.29477148, 1.12293191, 1.26440487, .04570705, .2]))
+        driver._measured = start.copy()
+        driver._last_write_time = self.clock.monotonic()
+        response = driver._on_set_torque(SimpleNamespace(data=True), SimpleNamespace())
+        self.assertTrue(response.success)
+        driver._commanded = start.copy()
+        driver._targets = dict(zip(JOINT_NAMES, start))
+        writes = []
+
+        def write(positions, _speed, _accel):
+            sent = quantize(positions)
+            self.bus.check_target(positions, sent)
+            writes.append(sent)
+
+        self.bus.write_positions = write
+        transport = LocalTransport(driver, self.clock, fault="entry")
+        base_spin, base_read = transport.spin, transport.read
+
+        def spin():
+            self.clock.seconds += 1. / config.control_hz - .02
+            base_spin()
+            if writes and self.bus.enabled:
+                driver._measured = np.asarray(writes[-1])
+
+        transport.spin = spin
+        transport.read = lambda topic: (
+            Feedback(self.clock.now().nanoseconds, self.clock.monotonic(), quantize(driver._commanded))
+            if topic == APPLIED_TARGET_TOPIC and driver._commanded is not None else base_read(topic))
+        with patch.object(FakeCourseArm, "_control_step", course._control_step), patch.object(
+                FakeCourseArm, "_on_target", course._on_target):
+            result = run_sequence(transport, lambda q, _: (
+                ("workspace_entry", True) if tcp_pose(q)[0][0] < self.profile.workspace[0, 0] else None),
+                self.profile, workspace_entry=True, emit=lambda _: None, clock=self.clock.monotonic)
+        self.assertEqual(result["status"], "settled", result)
+        self.assertTrue(result["torque_off_confirmed"])
+        self.assertGreaterEqual(tcp_pose(writes[-1])[0][0], self.profile.workspace[0, 0])
+        xyz = np.array([tcp_pose(q)[0] for q in [start, *writes]])
+        self.assertTrue(np.all(np.diff(xyz[:, 0]) >= -1e-10))
+        self.assertTrue(np.all(np.diff(xyz[:, 2]) >= -1e-10))
+        self.assertTrue(np.all(np.asarray(writes)[:, 3:] == start[3:]))
+        with self.assertRaisesRegex(ValueError, "diagnostic_tcp_workspace"):
+            validate_goal(start, start, start, self.profile)
 
     def test_actual_week09_ramp_with_encoder_quantization_and_lag(self):
         config, self.bus._sent_positions, course = self.week09_fixture()
@@ -570,6 +634,42 @@ class RobotActionDiagnosticTests(unittest.TestCase):
                     self.assertFalse(result["torque_off_confirmed"])
                     self.assertEqual(driver._diag_reason, "heartbeat_timeout")
                     self.assertFalse(bus.enabled)
+
+    def test_policy_startup_failure_stops_the_armed_session(self):
+        outside = [0.32560657, -1.29477148, 1.12293191, 1.26440487, .04570705, .2]
+        np.testing.assert_allclose(tcp_pose(outside)[0], [.16, -.0413, .05741], atol=1e-6)
+        for fault, expected in (
+            ("profile", "driver_control_profile_mismatch"),
+            ("sensor", "startup_timeout_waiting_for_feedback_or_armed_driver"),
+            ("workspace", "tcp_outside_workspace"),
+        ):
+            with self.subTest(fault=fault):
+                state = dict(session="armed-test", state="armed", policy_control=True, ticket="ticket",
+                             ready_for_target=True, applied_rad=Q.tolist(),
+                             control_sha256="wrong" if fault == "profile" else self.profile.digest)
+                stop = Mock(side_effect=lambda: state.update(state="disarmed", reason="manual_stop"))
+                send, action = Mock(), Mock()
+
+                def read(topic):
+                    if topic == STATUS_TOPIC:
+                        value = state
+                    elif topic == JOINT_TOPIC and fault != "sensor":
+                        value = outside if fault == "workspace" else Q
+                    else:
+                        return None
+                    return Feedback(self.clock.now().nanoseconds, self.clock.monotonic(), value)
+
+                transport = SimpleNamespace(
+                    spin=lambda timeout=.02: setattr(self.clock, "seconds", self.clock.seconds + timeout),
+                    read=read, only_guarded_driver=lambda: True, send_target=send, request_stop=stop,
+                )
+                result = run_stream(transport, self.profile, action, execute=True, duration=.1,
+                                    clock=self.clock.monotonic, emit=lambda _: None)
+                self.assertEqual(result["reason"], expected)
+                self.assertTrue(result["torque_off_confirmed"])
+                stop.assert_called_once()
+                send.assert_not_called()
+                action.assert_not_called()
 
     def test_serial_failure_latches_stop_unconfirmed_and_prevents_rearming(self):
         self.arm()

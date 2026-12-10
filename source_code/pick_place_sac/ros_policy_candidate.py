@@ -23,12 +23,11 @@ from .real_robot_ik import preview_target, tcp_pose
 from .record_robot_feedback import (
     APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, MAX_TARGET_AGE_NS, joint_message_record, ordered_values,
 )
-from .robot_action_diagnostic import RosDiagnostic, await_stop, wait_snapshot
+from .robot_action_diagnostic import STOP_CONFIRM_S, RosDiagnostic, await_stop, joint_velocity, wait_snapshot
 
 
 PERIOD_NS = round(PERIOD_S * NS_PER_SECOND)
 JOINT_MAX_AGE_NS = 200_000_000
-VELOCITY_MAX_GAP_NS = 150_000_000
 CUBE_TOPIC = "/pickplace/cube"
 CANDIDATE_TOPIC = "/pickplace/policy_candidate"
 
@@ -106,13 +105,11 @@ class CandidateLoop:
         if self.joint is not None and stamp <= self.joint.stamp:
             return
         position = self._joint_vector(record, "joint_position_rad")
-        self.velocity = self._joint_vector(record, "joint_velocity_rad_s")
-        self.velocity_source = "driver" if self.velocity is not None else None
-        if self.velocity is None and self.joint is not None and self.joint.value is not None and position is not None:
-            elapsed_ns = stamp - self.joint.stamp
-            if 5_000_000 <= elapsed_ns <= VELOCITY_MAX_GAP_NS:
-                self.velocity = (position - self.joint.value) * (NS_PER_SECOND / elapsed_ns)
-                self.velocity_source = "position_difference"
+        self.velocity, self.velocity_source = joint_velocity(
+            position, self._joint_vector(record, "joint_velocity_rad_s"), stamp,
+            None if self.joint is None else self.joint.value,
+            None if self.joint is None else self.joint.stamp,
+        )
         self.joint = Sample(stamp, received, position)
         if "last_applied_target_rad" in record:
             target_stamp = positive_ns(record, "last_applied_target_stamp_ns")
@@ -156,7 +153,10 @@ class CandidateLoop:
                                            (self.cube.stamp - self.origin) / NS_PER_SECOND)
         return "fresh"
 
-    def tick(self, now, steady, *, mode, action_only=False):
+    def tick(self, now, steady, *, mode, action_only=False, snapshot=None):
+        joint, target, velocity, velocity_source = (
+            (self.joint, self.target, self.velocity, self.velocity_source) if snapshot is None else snapshot
+        )
         started = time.perf_counter()
         interval = None if self.last_tick_steady is None else (steady - self.last_tick_steady) / 1e6
         clock_paused = self.last_tick_ros == now
@@ -168,42 +168,42 @@ class CandidateLoop:
             issues.append("ros_clock_rewound")
         elif clock_paused:
             issues.append("ros_clock_not_advancing")
-        if self.joint is None:
+        if joint is None:
             issues.append("joint_feedback_missing")
         else:
-            issue = self.joint.issue(now, JOINT_MAX_AGE_NS, receipt_age=self.receipt_age)
+            issue = joint.issue(now, JOINT_MAX_AGE_NS, receipt_age=self.receipt_age)
             if issue:
                 issues.append(f"joint_feedback_{issue}")
-            elif self.joint.value is None:
+            elif joint.value is None:
                 issues.append("invalid_joint_position_or_names")
-            elif self.velocity is None or not np.isfinite(self.velocity).all():
+            elif velocity is None or not np.isfinite(velocity).all():
                 issues.append("joint_velocity_unavailable")
             else:
-                q = self.joint.value
+                q = joint.value
                 xyz, rotation = tcp_pose(q)
                 wxyz = np.zeros(4)
                 mju_mat2Quat(wxyz, rotation.ravel())
                 quaternion = wxyz[[1, 2, 3, 0]]
                 if self.origin is None:
-                    self.origin = self.joint.received if self.receipt_age else self.joint.stamp
+                    self.origin = joint.received if self.receipt_age else joint.stamp
                     if self.cube is not None and self.cube.value is not None and not self.cube.issue(now, self.cube_max_age_ns):
                         self.origin = min(self.origin, self.cube.stamp)
-        target_issue = "missing" if self.target is None else self.target.issue(
+        target_issue = "missing" if target is None else target.issue(
             now, MAX_TARGET_AGE_NS, receipt_age=self.receipt_age)
-        if target_issue is None and self.target.value is None:
+        if target_issue is None and target.value is None:
             target_issue = "invalid"
         if target_issue in ("stale", "future"):
             issues.append(f"applied_target_{target_issue}")
-        prior = self.target if target_issue is None else None
+        prior = target if target_issue is None else None
         vision_status = self._update_vision(now)
         elapsed = None if self.origin is None else (now - self.origin) / NS_PER_SECOND
         frame = FeedbackFrame(
-            stamp_ns=None if self.joint is None else self.joint.stamp,
+            stamp_ns=None if joint is None else joint.stamp,
             received_ros_ns=now, time_s=elapsed, position=q,
-            velocity=self.velocity if q is not None else None,
-            velocity_source=self.velocity_source, last_target=None if prior is None else prior.value,
+            velocity=velocity if q is not None else None,
+            velocity_source=velocity_source, last_target=None if prior is None else prior.value,
             last_target_stamp_ns=None if prior is None else prior.stamp,
-            pose_stamp_ns=None if xyz is None else self.joint.stamp, tcp_xyz_m=xyz,
+            pose_stamp_ns=None if xyz is None else joint.stamp, tcp_xyz_m=xyz,
             quaternion_xyzw=quaternion, issues=tuple(issues),
         )
         skipped_periods = int(self.policy_tick_skipped)
@@ -218,9 +218,9 @@ class CandidateLoop:
             mode=mode, ros_stamp_ns=now, control_interval_ms=interval,
             skipped_policy_periods=skipped_periods,
             control_work_ms=(time.perf_counter() - started) * 1000,
-            joint_age_ms=None if self.joint is None else self.joint.age_ms(now),
-            joint_transit_ms=None if self.joint is None else self.joint.age_ms(self.joint.received),
-            target_age_ms=None if self.target is None else self.target.age_ms(now),
+            joint_age_ms=None if joint is None else joint.age_ms(now),
+            joint_transit_ms=None if joint is None else joint.age_ms(joint.received),
+            target_age_ms=None if target is None else target.age_ms(now),
             target_feedback=target_issue or "fresh",
             cube_age_ms=None if self.cube is None or not self.cube.stamp else self.cube.age_ms(now),
             cube_transit_ms=None if self.cube is None or not self.cube.stamp else self.cube.age_ms(self.cube.received),
@@ -264,6 +264,26 @@ def print_record(result):
     print(json.dumps(result, allow_nan=False), flush=True)
 
 
+def stop_policy_session(io, session, clock):
+    status = io.read(STATUS_TOPIC)
+    if session is None:
+        deadline = clock() + STOP_CONFIRM_S
+        while clock() < deadline:
+            if status is not None and io.only_guarded_driver():
+                if status.value.get("state") == "disarmed":
+                    return True, status.value.get("reason")
+                if status.value.get("state") == "armed" and status.value.get("session"):
+                    session = status.value["session"]
+                    break
+            io.spin()
+            status = io.read(STATUS_TOPIC)
+        if session is None:
+            return False, "armed_session_not_confirmed"
+    if status is None or (status.value.get("session") == session and status.value.get("state") != "disarmed"):
+        io.request_stop()
+    return await_stop(io, session, clock)
+
+
 def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL_S, limits=None,
                emit=print_record, clock=time.monotonic):
     """Use the same measured-TCP/applied-target mapping for every Action source."""
@@ -271,6 +291,7 @@ def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL
     source_done = False
     reason, confirmed, stop_reason = "completed", None, None
     sent = steps = 0
+    outside_workspace = None
     if limits is None:
         limits = profile.low, profile.high
     try:
@@ -309,16 +330,20 @@ def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL
                 ticket = state.get("ticket")
                 if source_done or not ticket or ticket == last_ticket or not state.get("ready_for_target"):
                     continue
-                applied, prior_stamp = state.get("applied_rad"), status.stamp
+                applied, applied_sample = state.get("applied_rad"), status
                 if vector(applied, len(JOINT_NAMES)) is None:
                     raise ValueError("invalid_driver_applied_target")
             else:
                 previous = io.read(APPLIED_TARGET_TOPIC)
-                applied, prior_stamp = ((measured, joint.stamp) if previous is None
-                                        else (previous.value, previous.stamp))
+                applied_sample = joint if previous is None else previous
+                applied = applied_sample.value
             prior = np.asarray(applied, dtype=float)
+            xyz, _ = tcp_pose(measured)
+            if np.any((xyz < profile.workspace[:, 0]) | (xyz > profile.workspace[:, 1])):
+                outside_workspace = dict(tcp_xyz_m=xyz.tolist(), tcp_workspace_m=profile.workspace.tolist())
+                raise ValueError("tcp_outside_workspace")
             try:
-                action = next_action(prior, prior_stamp)
+                action = next_action(joint, Sample(applied_sample.stamp, applied_sample.received_ns, prior))
             except StopIteration:
                 if not execute or last_ticket == acknowledged:
                     break
@@ -329,7 +354,6 @@ def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL
                     continue  # Wait for enough real samples to initialize a policy observation.
                 raise ValueError("policy_observation_unavailable")
             action = validate_action(action, 6)
-            xyz, _ = tcp_pose(measured)
             preview = preview_target(action, xyz, prior, limits, profile.control, PERIOD_S)
             goal = preview.targets_rad
             if goal is None:
@@ -356,12 +380,11 @@ def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         reason = str(exc)
     finally:
-        if session is not None:
-            status = io.read(STATUS_TOPIC)
-            if status is None or (status.value.get("session") == session and status.value.get("state") != "disarmed"):
-                io.request_stop()
-            confirmed, stop_reason = await_stop(io, session, clock)
+        if execute:
+            confirmed, stop_reason = stop_policy_session(io, session, clock)
     result = dict(reason=reason, commands_sent=sent, steps=steps, torque_off_confirmed=confirmed, stop_reason=stop_reason)
+    if outside_workspace is not None:
+        result.update(outside_workspace)
     emit(result)
     return result
 
@@ -372,44 +395,46 @@ def stream(args):
     from rclpy.signals import SignalHandlerOptions
     from std_msgs.msg import String
 
-    loop = None
-    limits = None
-    if args.actions is not None:
-        rows = json.loads(args.actions.read_text(encoding="utf-8"))
-        if not isinstance(rows, list) or not rows:
-            raise ValueError("--actions requires a nonempty JSON array of 6D Actions")
-        actions = iter([validate_action(row, 6) for row in rows])
-        profile = Profile.load(DEFAULT_CONTROL)
+    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+    node = io = None
+    try:
+        node = rclpy.create_node("term_sensor36_policy_stream")
+        io = RosDiagnostic(node, rclpy.spin_once, args.execute, policy_control=True)
+        if not 0. < args.duration <= POLICY_TRIAL_S:
+            raise ValueError(f"stream duration must be in (0, {POLICY_TRIAL_S:g}] seconds")
+        loop = None
+        limits = None
+        if args.actions is not None:
+            rows = json.loads(args.actions.read_text(encoding="utf-8"))
+            if not isinstance(rows, list) or not rows:
+                raise ValueError("--actions requires a nonempty JSON array of 6D Actions")
+            actions = iter([validate_action(row, 6) for row in rows])
+            profile = Profile.load(DEFAULT_CONTROL)
+        else:
+            import torch
 
-        def next_action(_prior, _stamp):
-            return next(actions)
-    else:
-        import torch
+            torch.set_num_threads(1)
+            loop = CandidateLoop(args.bundle, receipt_age=True)
+            limits = loop.runner.limits
+            profile = Profile.load(args.bundle / "policy_control.yaml")
 
-        torch.set_num_threads(1)
-        loop = CandidateLoop(args.bundle, receipt_age=True)
-        limits = loop.runner.limits
-        profile = Profile.load(args.bundle / "policy_control.yaml")
-
-        def next_action(prior, stamp):
+        def next_action(joint, target):
+            if loop is None:
+                return next(actions)
             now = node.get_clock().now().nanoseconds
             if not loop.runner.policy.calls and (
                 loop.cube is None or loop.cube.value is None or loop.cube.issue(now, loop.cube_max_age_ns)
             ):
                 return None
-            loop._set_target(stamp, now, prior)
-            row = loop.tick(now, time.monotonic_ns(), mode="policy_stream", action_only=True)
+            snapshot = (Sample(joint.stamp, joint.received_ns, np.asarray(joint.value)),
+                        target, joint.velocity, joint.velocity_source)
+            row = loop.tick(now, time.monotonic_ns(), mode="policy_stream", action_only=True, snapshot=snapshot)
             if row["status"] == "action":
                 return row["action"]
             if set(row.get("reasons", ())) == {"joint_velocity_unavailable"}:
                 return None
             raise ValueError(",".join(row.get("reasons", ())) or "policy_action_unavailable")
 
-    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
-    node = None
-    try:
-        node = rclpy.create_node("term_sensor36_policy_stream")
-        io = RosDiagnostic(node, rclpy.spin_once, args.execute, observe_joint=None if loop is None else loop.ingest_feedback)
         if loop is not None:
             def receive_cube(message):
                 try:
@@ -424,6 +449,11 @@ def stream(args):
         result = run_stream(io, profile, next_action, execute=args.execute, duration=args.duration, limits=limits)
         return 0 if result["reason"] in ("completed", "interrupted") and (
             not args.execute or result["torque_off_confirmed"]) else 2
+    except (OSError, ValueError, TypeError, KeyError, ImportError, RuntimeError, KeyboardInterrupt):
+        if args.execute and io is not None:
+            confirmed, reason = stop_policy_session(io, None, time.monotonic)
+            print_record(dict(torque_off_confirmed=confirmed, stop_reason=reason))
+        raise
     finally:
         if node is not None:
             node.destroy_node()
@@ -511,8 +541,6 @@ def main():
 
     try:
         if args.mode == "stream":
-            if not 0. < args.duration <= POLICY_TRIAL_S:
-                parser.error(f"stream duration must be in (0, {POLICY_TRIAL_S:g}] seconds")
             return stream(args)
         import torch
 
@@ -525,15 +553,15 @@ def main():
             return 0
         vision = []
         if args.vision:
-            with args.vision.open(encoding="utf-8") as stream:
-                vision = list(read_jsonl(stream))
+            with args.vision.open(encoding="utf-8") as vision_file:
+                vision = list(read_jsonl(vision_file))
         candidates = 0
-        with args.feedback.open(encoding="utf-8") as stream:
-            for row in replay(loop, read_jsonl(stream), vision):
+        with args.feedback.open(encoding="utf-8") as feedback_file:
+            for row in replay(loop, read_jsonl(feedback_file), vision):
                 print_record(row)
                 candidates += row["status"] == "candidate"
         return 0 if candidates else 2
-    except (OSError, ValueError, KeyError, ImportError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, ImportError) as exc:
         parser.error(str(exc))
 
 
