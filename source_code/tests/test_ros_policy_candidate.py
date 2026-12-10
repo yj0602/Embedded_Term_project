@@ -256,7 +256,9 @@ class CandidateLoopTest(unittest.TestCase):
         for use_bundle in (False, True):
             with self.subTest(bundle=use_bundle), TemporaryDirectory() as directory:
                 actions_path = Path(directory) / "actions.json"
-                actions_path.write_text(json.dumps([TEST_ACTION]), encoding="utf-8")
+                actions_path.write_text(json.dumps([[0., 0., 0., .1, .05, 0.]]), encoding="utf-8")
+                applied = Q.copy()
+                applied[3:5] = [.023, .030]
                 arguments = ["--bundle", str(BUNDLE)] if use_bundle else ["--actions", str(actions_path)]
                 subscribers = {}
                 node = Mock()
@@ -271,6 +273,7 @@ class CandidateLoopTest(unittest.TestCase):
                     message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec)),
                                               name=JOINT_NAMES, position=Q, velocity=np.zeros(6), effort=[])
                     subscribers[JOINT_TOPIC](message)
+                    subscribers[APPLIED_TARGET_TOPIC](SimpleNamespace(**{**vars(message), "position": applied}))
                     if use_bundle:
                         subscribers[CUBE_TOPIC](SimpleNamespace(data=json.dumps(cube(now))))
                     time.sleep(timeout_sec)
@@ -295,6 +298,9 @@ class CandidateLoopTest(unittest.TestCase):
                 self.assertGreater(rows[-1]["steps"], 0)
                 self.assertEqual(rows[-1]["commands_sent"], 0)
                 self.assertTrue(all(row["hardware_output"] is False for row in rows[:-1]))
+                if not use_bundle:
+                    np.testing.assert_allclose(rows[0]["applied_rad"][3:5], [.023, .030])
+                    np.testing.assert_allclose(rows[0]["goal_rad"][3:5], [.008, .0128])
                 node.create_publisher.assert_not_called()
                 node.create_client.assert_not_called()
 

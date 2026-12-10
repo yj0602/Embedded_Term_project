@@ -91,7 +91,8 @@ class TargetPreview:
     reason: str
 
 
-def preview_target(action, measured_xyz, previous_target, limits, config, period_s, *, uniform_rate_limit=False):
+def preview_target(action, measured_xyz, previous_target, limits, config, period_s, *,
+                   uniform_rate_limit=False, measured_joints=None):
     """Apply the simulation's 6D mapping and the driver-rate cap after IK."""
     action = validate_action(action, 6)
     measured_xyz = np.asarray(measured_xyz, dtype=float)
@@ -109,8 +110,18 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
     if np.any(previous_target < low) or np.any(previous_target > high):
         return TargetPreview(None, requested, None, None, 0., "previous_target_outside_joint_limits")
 
-    joint_low = np.maximum(low, previous_target - joint_step)
-    joint_high = np.minimum(high, previous_target + joint_step)
+    reference = previous_target
+    if measured_joints is not None:
+        measured_joints = np.asarray(measured_joints, dtype=float)
+        if measured_joints.shape != (6,) or not np.isfinite(measured_joints).all():
+            raise ValueError("Expected six finite measured joints")
+        # Arm and wrist actions are incremental. The jaw action is an absolute opening.
+        reference = np.r_[measured_joints[:5], previous_target[-1]]
+        if np.any(reference < low) or np.any(reference > high):
+            return TargetPreview(None, requested, None, None, 0., "measured_joint_outside_limits")
+
+    joint_low = np.maximum(low, reference - joint_step)
+    joint_high = np.minimum(high, reference + joint_step)
     ik = config["ik"]
 
     def solve_pose(xyz, roll, flex, *, prior):
@@ -121,12 +132,13 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
         pose = target[:5] if residual <= ik["accepted_residual_m"] else None
         return pose, residual, None
 
-    command = map_action(action, measured_xyz, previous_target, limits, workspace, xyz_step, joint_step,
+    command = map_action(action, measured_xyz, reference, limits, workspace, xyz_step, joint_step,
                          config["gripper_target_rad"], ik["backtrack"], solve_pose)
     residual = command.ik_residual_m if np.isfinite(command.ik_residual_m) else None
     if not command.accepted:
         return TargetPreview(None, requested, None, residual, 0., command.reason)
-    targets = rate_limited_targets(previous_target, command.targets_rad, DRIVER_SPEED_LIMITS_RAD_S * period_s,
+    targets = rate_limited_targets(previous_target, command.targets_rad,
+                                   np.minimum(joint_step, DRIVER_SPEED_LIMITS_RAD_S * period_s),
                                    uniform=uniform_rate_limit)
     solved = tcp_kinematics(targets)[0]
     if np.any(solved < workspace_low) or np.any(solved > workspace_high):

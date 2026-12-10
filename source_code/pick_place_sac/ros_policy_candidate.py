@@ -354,7 +354,7 @@ def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL
                     continue  # Wait for enough real samples to initialize a policy observation.
                 raise ValueError("policy_observation_unavailable")
             action = validate_action(action, 6)
-            preview = preview_target(action, xyz, prior, limits, profile.control, PERIOD_S)
+            preview = preview_target(action, xyz, prior, limits, profile.control, PERIOD_S, measured_joints=measured)
             goal = preview.targets_rad
             if goal is None:
                 raise ValueError(preview.reason)
