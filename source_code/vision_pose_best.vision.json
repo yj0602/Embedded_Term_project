@@ -1,0 +1,9 @@
+{
+  "classes": [
+    {"name": "cube1", "point_mode": "box_center"},
+    {"name": "cube2", "point_mode": "box_center"},
+    {"name": "tip", "point_mode": "manual"}
+  ],
+  "kpt_shape": [1, 3],
+  "image_size": [640, 480]
+}
