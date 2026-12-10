@@ -10,7 +10,7 @@ import time
 import numpy as np
 import yaml
 
-from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, tcp_pose
+from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, FIXED_TRANSFORMS, tcp_pose, transform_xyz_rpy
 from .record_robot_feedback import JOINT_NAMES
 
 
@@ -121,14 +121,47 @@ class AppliedTargetBus:
         self.bus.close()
 
 
+class WorktableClearance:
+    """Calibrated lower finger surfaces in the course FK's TCP frame."""
+
+    # Moving jaw hinge from robot.xml, expressed in the course TCP frame.
+    _wrist_to_tcp = FIXED_TRANSFORMS[-1]
+    _pivot_tcp = _wrist_to_tcp[:3, :3].T @ (np.array([.0202, .0188, -.0234]) - _wrist_to_tcp[:3, 3])
+
+    def __init__(self, calibration):
+        if calibration["frame_id"] != "base_link":
+            raise ValueError("Worktable calibration must use base_link")
+        self.table_z = float(calibration["worktable_z_m"])
+        self.margin = float(calibration["clearance_m"])
+        self.reference = float(calibration["moving_jaw_reference_rad"])
+        self.fixed = np.asarray(calibration["fixed_tip_points_tcp_m"], dtype=float)
+        moving = np.asarray(calibration["moving_tip_points_tcp_m"], dtype=float)
+        if (not np.isfinite([self.table_z, self.margin, self.reference]).all() or self.margin <= 0
+                or any(p.ndim != 2 or p.shape[1] != 3 or len(p) == 0 or not np.isfinite(p).all()
+                       for p in (self.fixed, moving))):
+            raise ValueError("Worktable calibration needs finite 3D finger points and a positive clearance")
+        self.moving_from_pivot = moving - self._pivot_tcp
+
+    def check(self, joints, xyz, orientation):
+        # The moving jaw rotates about the negative Y axis of the course TCP.
+        jaw = transform_xyz_rpy((0., 0., 0.), (0., self.reference - joints[5], 0.))[:3, :3]
+        moving = self.moving_from_pivot @ jaw.T + self._pivot_tcp
+        lowest = min(np.min(self.fixed @ orientation[2]), np.min(moving @ orientation[2]))
+        clearance = xyz[2] + lowest - self.table_z
+        if not np.isfinite(clearance) or clearance < self.margin:
+            raise ValueError(f"fingertip_worktable_clearance: {clearance * 1000:.2f} mm"
+                             f" (minimum {self.margin * 1000:.2f} mm)")
+
+
 class ArmWatchdogMixin:
     """Use Week9 joint targets and stop locally when commands or feedback stop."""
 
-    def __init__(self, bus, config, *, workspace):
+    def __init__(self, bus, config, *, workspace, worktable=None):
         from rclpy.clock import Clock, ClockType
 
         super().__init__(bus, config)
         self._workspace = np.asarray(workspace, dtype=float)
+        self._worktable = worktable
         self._last_target_at = None
         self._bus.check_target = self._check_target
         self._bus.verify_torque_off()
@@ -137,13 +170,18 @@ class ArmWatchdogMixin:
         self._control_timer = self.create_timer(1. / config.control_hz, self._control_step, clock=clock)
 
     def _check_target(self, _raw, sent):
-        xyz, _ = tcp_pose(sent)
+        xyz, orientation = tcp_pose(sent)
         if np.any((xyz < self._workspace[:, 0]) | (xyz > self._workspace[:, 1])):
             raise ValueError("tcp_outside_workspace")
         for name, angle in zip(self._config.joint_names, sent, strict=True):
             low, high = self._config.limit_rad[name]
             if not low <= angle <= high:
                 raise ValueError(f"{name} actuator target outside joint limits")
+        if self._worktable is None:
+            raise ValueError("worktable_calibration_required")
+        self._worktable.check(sent, xyz, orientation)
+        if not np.array_equal(self._measured, sent):
+            self._worktable.check(self._measured, *tcp_pose(self._measured))
 
     @staticmethod
     def _stale(stamp, now):
@@ -224,8 +262,16 @@ def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control", type=Path, default=DEFAULT_CONTROL,
                         help="Policy control YAML for the TCP workspace")
+    parser.add_argument("--worktable-calibration", type=Path,
+                        help="Measured table and fingertip geometry JSON. Required to enable torque.")
     options, ros_args = parser.parse_known_args(args)
     workspace = yaml.safe_load(options.control.read_text(encoding="utf-8"))["tcp_workspace_m"]
+    worktable = None
+    if options.worktable_calibration is not None:
+        try:
+            worktable = WorktableClearance(json.loads(options.worktable_calibration.read_text(encoding="utf-8")))
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            parser.error(f"Invalid worktable calibration: {exc}")
 
     import rclpy
     from ament_index_python.packages import get_package_share_directory
@@ -250,7 +296,9 @@ def main(args=None):
             for name, speed in zip(config.joint_names, DRIVER_SPEED_LIMITS_RAD_S, strict=True)
         })
         bus = AppliedTargetBus(FeetechBus(config), config.joint_names)
-        node = ArmIo(bus, config, workspace=workspace)
+        node = ArmIo(bus, config, workspace=workspace, worktable=worktable)
+        if worktable is None:
+            node.get_logger().warning("Feedback only: pass --worktable-calibration to enable torque")
         publisher = node.create_publisher(JointState, APPLIED_TARGET_TOPIC, 10)
 
         def publish(positions):

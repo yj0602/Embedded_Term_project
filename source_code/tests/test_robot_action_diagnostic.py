@@ -10,7 +10,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 import yaml
 
-from pick_place_sac.arm_io_feedback import ArmWatchdogMixin, AppliedTargetBus, COMM_TIMEOUT_S, DEFAULT_CONTROL
+from pick_place_sac.arm_io_feedback import (
+    ArmWatchdogMixin, AppliedTargetBus, COMM_TIMEOUT_S, DEFAULT_CONTROL, WorktableClearance,
+)
+from pick_place_sac.real_robot_ik import tcp_pose
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.robot_action_diagnostic import Feedback, READY_RAD, READY_TOL_RAD, ready_path_checker, run_ready
 from pick_place_sac.ros_policy_candidate import run_stream
@@ -103,7 +106,10 @@ class LocalWeek9:
         class Driver(ArmWatchdogMixin, course):
             pass
 
-        self.driver = Driver(self.bus, config, workspace=self.control["tcp_workspace_m"])
+        table = WorktableClearance(dict(frame_id="base_link", worktable_z_m=-.10, clearance_m=.001,
+                                        moving_jaw_reference_rad=.2, fixed_tip_points_tcp_m=[[0., 0., 0.]],
+                                        moving_tip_points_tcp_m=[[0., 0., 0.]]))
+        self.driver = Driver(self.bus, config, workspace=self.control["tcp_workspace_m"], worktable=table)
         self.driver._read_and_publish()
         self.next_read = self.clock.seconds + 1. / config.publish_hz
         self.next_write = self.clock.seconds + 1. / config.control_hz
@@ -175,6 +181,95 @@ class Week9ControlTests(unittest.TestCase):
         self.assertTrue(result["torque_off_confirmed"])
         self.assertGreater(abs(rows[0]["goal_rad"][4] - rows[0]["measured_rad"][4]), .04)
         self.assertEqual(len({tuple(row["measured_rad"]) for row in rows[:-1]}), 1)
+
+    def test_prepare_holds_torque_until_policy_ends(self):
+        io = LocalWeek9(self)
+        rows, inference_times = [], []
+
+        def action(joint, applied):
+            self.assertTrue(io.bus.enabled)
+            if not inference_times:
+                self.assertLessEqual(np.max(np.abs(joint.value - READY_RAD)), READY_TOL_RAD)
+                self.assertLessEqual(np.max(np.abs(applied.value - READY_RAD)), READY_TOL_RAD)
+            inference_times.append(io.clock.seconds)
+            # No camera detection on the first two attempts.
+            return None if len(inference_times) <= 2 else [0., 0., 0., .1, 0., -.4]
+
+        result = run_stream(io, io.control, action, execute=True, prepare=True, duration=.24,
+                            emit=rows.append, clock=io.clock.monotonic)
+        self.assertEqual(result["reason"], "completed", result)
+        self.assertTrue(result["policy_started"])
+        self.assertTrue(result["torque_off_confirmed"])
+        self.assertEqual(io.torque_requests, [True, False])
+        phases = [row["phase"] for row in rows if "phase" in row]
+        first = phases.index("policy")
+        self.assertGreater(first, 2)
+        np.testing.assert_allclose(io.commands[:first - 1], np.broadcast_to(READY_RAD, (first - 1, 6)))
+        self.assertGreaterEqual(phases.count("policy"), 6)
+
+    def test_prepare_stops_if_camera_never_recovers_or_operator_interrupts(self):
+        for reason in ("prepare_input_timeout", "interrupted", "joint_feedback_unavailable"):
+            with self.subTest(reason=reason):
+                io = LocalWeek9(self)
+                original_read = io.read
+
+                def read(topic):
+                    if reason == "joint_feedback_unavailable" and io.commands and topic == JOINT_TOPIC:
+                        return None
+                    return original_read(topic)
+
+                def action(*_):
+                    if reason == "interrupted":
+                        raise KeyboardInterrupt
+                    return None
+
+                io.read = read
+                result = run_stream(io, io.control, action, execute=True, prepare=True,
+                                    emit=lambda _: None, clock=io.clock.monotonic)
+                self.assertEqual(result["reason"], reason, result)
+                self.assertFalse(result["policy_started"])
+                self.assertTrue(result["torque_off_confirmed"])
+                self.assertEqual(io.torque_requests, [True, False])
+
+    def test_prepare_requires_clearance_and_stops_before_interfering_write(self):
+        io = LocalWeek9(self)
+        check = io.driver._worktable
+        io.driver._worktable = None
+        with self.assertRaisesRegex(RuntimeError, "worktable_calibration_required"):
+            io.set_torque(True)
+        io.driver._worktable = check
+        table_z = tcp_pose(io.bus.q)[0][2]
+        check.table_z = table_z
+        with self.assertRaisesRegex(RuntimeError, "fingertip_worktable_clearance"):
+            io.set_torque(True)
+        self.assertFalse(io.bus.enabled)
+        self.assertEqual(len(io.bus.writes), 0)
+
+        ready_z = tcp_pose(READY_RAD)[0][2]
+        self.assertGreater(table_z, ready_z)
+        check.table_z = (table_z + ready_z) / 2 - check.margin
+        io.set_torque(True)
+        for _ in range(18):
+            io.send_target(READY_RAD)
+            io.spin(.04)
+        self.assertFalse(io.bus.enabled)
+        self.assertIsNone(io.bus.applied)
+        self.assertGreater(len(io.bus.writes), 0)
+        np.testing.assert_allclose(io.commands[-1], READY_RAD)
+        for raw, _, _ in io.bus.writes:
+            sent = io.bus._sent_positions(raw)
+            check.check(sent, *tcp_pose(sent))
+
+    def test_clearance_rotates_moving_finger_with_the_measured_opening(self):
+        moving = WorktableClearance._pivot_tcp + [0., 0., -.02]
+        check = WorktableClearance(dict(frame_id="base_link", worktable_z_m=0., clearance_m=.001,
+                                        moving_jaw_reference_rad=.2, fixed_tip_points_tcp_m=[[0., 0., 0.]],
+                                        moving_tip_points_tcp_m=[moving]))
+        xyz = [0., 0., -moving[2]]
+        with self.assertRaisesRegex(ValueError, "fingertip_worktable_clearance"):
+            check.check(READY_RAD, xyz, np.eye(3))
+        opened = READY_RAD + [0., 0., 0., 0., 0., 1.]
+        check.check(opened, xyz, np.eye(3))
 
     def test_watchdog_stops_on_command_loss_and_rejects_further_motion(self):
         io = LocalWeek9(self)

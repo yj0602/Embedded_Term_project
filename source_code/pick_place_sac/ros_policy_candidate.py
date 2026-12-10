@@ -22,7 +22,10 @@ from .real_robot_ik import preview_target, tcp_pose
 from .record_robot_feedback import (
     APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, MAX_TARGET_AGE_NS, joint_message_record, ordered_values,
 )
-from .robot_action_diagnostic import PERIOD_S, RosJointControl, joint_velocity, run_targets
+from .robot_action_diagnostic import (
+    PERIOD_S, READY_RAD, READY_TOL_RAD, STARTUP_TIMEOUT_S, RosJointControl, joint_velocity, ready_feedback,
+    ready_path, ready_path_checker, run_targets,
+)
 
 
 PERIOD_NS = round(PERIOD_S * NS_PER_SECOND)
@@ -148,11 +151,11 @@ class CandidateLoop:
         if issue:
             return issue
         capture = self.cube.received if self.receipt_age else self.cube.stamp
-        if self.origin is None or capture < self.origin:
+        if self.origin is None or (capture < self.origin and not self.receipt_age):
             return "before_episode"
         detection = self.cube.value
         snapshot.detection = CubeDetection(detection.plane_xy_m, detection.yaw_rad,
-                                           (capture - self.origin) / NS_PER_SECOND)
+                                           max(0, capture - self.origin) / NS_PER_SECOND)
         return "fresh"
 
     def tick(self, now, steady, *, mode, action_only=False, snapshot=None):
@@ -269,16 +272,45 @@ def print_record(result):
 
 
 def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL_S, limits=None,
-               emit=print_record, clock=time.monotonic):
+               prepare=False, emit=print_record, clock=time.monotonic):
     """Map direct and SAC Actions to the same Week9 JointState targets."""
     if limits is None:
         limits = np.asarray([control["joint_limits_rad"][name] for name in JOINT_NAMES]).T
+    check = ready_path_checker(control) if prepare else None
+    prepare_deadline = ready_at = policy_started_at = None
 
     def next_goal(joint, applied):
+        nonlocal prepare_deadline, ready_at, policy_started_at
+        if prepare and policy_started_at is None:
+            if prepare_deadline is None:
+                path = ready_path(joint.value, check)
+                emit(dict(phase="prepare_preview", hardware_output=False, **path))
+                prepare_deadline = clock() + STARTUP_TIMEOUT_S
+            now = clock()
+            if now >= prepare_deadline:
+                raise ValueError("prepare_input_timeout" if ready_at is not None else "ready_pose_timeout")
+            feedback = ready_feedback(joint.value)
+            reached = feedback["max_ready_error_rad"] <= READY_TOL_RAD
+            if not execute and not reached:
+                # A dry run cannot move the arm to a pose from which to infer.
+                raise StopIteration
+            if not reached:
+                ready_at = None
+            elif ready_at is None:
+                ready_at = now
+            if execute and (ready_at is None or applied is joint or min(joint.arrival, applied.arrival) <= ready_at
+                            or np.max(np.abs(READY_RAD - applied.value)) > READY_TOL_RAD):
+                return READY_RAD, dict(phase="prepare", **feedback)
+        if prepare and policy_started_at is not None and clock() - policy_started_at >= duration:
+            raise StopIteration
+
         prior = np.asarray(applied.value, dtype=float)
         measured = np.asarray(joint.value, dtype=float)
+        action_at = clock()
         action = next_action(joint, Sample(applied.stamp, applied.received_ns, prior))
         if action is None:
+            if prepare and policy_started_at is None:
+                return READY_RAD, dict(phase="prepare", **ready_feedback(measured))
             return None
         xyz, _ = tcp_pose(measured)
         preview = preview_target(action, xyz, prior, limits, control, PERIOD_S,
@@ -286,17 +318,24 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
         goal = preview.targets_rad
         if goal is None:
             raise ValueError(preview.reason)
-        return goal, dict(action=np.asarray(action).tolist(), goal_rad=goal.tolist(),
+        if policy_started_at is None:
+            policy_started_at = action_at
+        return goal, dict(phase="policy", action=np.asarray(action).tolist(), goal_rad=goal.tolist(),
                           measured_rad=measured.tolist(), applied_rad=prior.tolist(), tcp_xyz_m=xyz.tolist(),
                           requested_tcp_xyz_m=preview.requested_tcp_xyz_m.tolist(),
                           goal_tcp_xyz_m=preview.solved_tcp_xyz_m.tolist())
 
-    result = run_targets(io, next_goal, execute=execute, duration=duration, emit=emit, clock=clock)
+    result = run_targets(io, next_goal, execute=execute, duration=None if prepare else duration,
+                         emit=emit, clock=clock)
+    if prepare:
+        result["policy_started"] = policy_started_at is not None
     emit(result)
     return result
 
 
 def stream(args):
+    if args.prepare and args.bundle is None:
+        raise ValueError("--prepare requires --bundle")
     import rclpy
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from rclpy.signals import SignalHandlerOptions
@@ -334,6 +373,8 @@ def stream(args):
                 or loop.cube.issue(now, loop.cube_max_age_ns, receipt_age=True)
             ):
                 return None
+            if args.prepare and loop.origin is None and joint.velocity is not None:
+                loop.origin = now
             snapshot = (Sample(joint.stamp, joint.received_ns, np.asarray(joint.value)),
                         target, joint.velocity, joint.velocity_source)
             row = loop.tick(now, time.monotonic_ns(), mode="policy_stream", action_only=True, snapshot=snapshot)
@@ -354,9 +395,10 @@ def stream(args):
 
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
             node.create_subscription(String, CUBE_TOPIC, receive_cube, qos)
-        result = run_stream(io, control, next_action, execute=args.execute, duration=args.duration, limits=limits)
+        result = run_stream(io, control, next_action, execute=args.execute, duration=args.duration, limits=limits,
+                            prepare=args.prepare)
         return 0 if result["reason"] == "completed" and (
-            not args.execute or result["torque_off_confirmed"]) else 2
+            not args.execute or (result["torque_off_confirmed"] and result.get("policy_started", True))) else 2
     finally:
         if node is not None:
             node.destroy_node()
@@ -431,6 +473,7 @@ def main():
     source.add_argument("--actions", type=Path, help="JSON array of normalized six-axis Actions")
     source.add_argument("--bundle", type=Path, help="Sensor36 SAC policy bundle")
     online.add_argument("--execute", action="store_true", help="Enable torque and publish Week9 joint targets")
+    online.add_argument("--prepare", action="store_true", help="Reach the official pose before starting SAC")
     online.add_argument("--duration", type=float, default=POLICY_TRIAL_S)
     for mode in (ros, offline):
         mode.add_argument("--bundle", type=Path, required=True)

@@ -266,8 +266,8 @@ class CandidateLoopTest(unittest.TestCase):
 
     def test_stream_cli_runs_direct_and_sac_dry_run(self):
         module = "pick_place_sac.ros_policy_candidate"
-        for use_bundle in (False, True):
-            with self.subTest(bundle=use_bundle), TemporaryDirectory() as directory:
+        for use_bundle, prepare in ((False, False), (True, False), (True, True)):
+            with self.subTest(bundle=use_bundle, prepare=prepare), TemporaryDirectory() as directory:
                 actions_path = Path(directory) / "actions.json"
                 actions_path.write_text(json.dumps([[0., 0., 0., .1, .05, 0.],
                                                     [0., 0., 0., 0., .1, 0.],
@@ -276,6 +276,8 @@ class CandidateLoopTest(unittest.TestCase):
                 applied[3:5] = [.023, .030]
                 arguments = (["--bundle", "policies/sensor36_v11g_sac"]
                              if use_bundle else ["--actions", str(actions_path)])
+                if prepare:
+                    arguments.append("--prepare")
                 subscribers = {}
                 node = Mock()
                 node.create_subscription.side_effect = lambda _, topic, cb, _qos: subscribers.update({topic: cb})
@@ -314,6 +316,10 @@ class CandidateLoopTest(unittest.TestCase):
                 self.assertGreater(rows[-1]["steps"], 0)
                 self.assertEqual(rows[-1]["commands_sent"], 0)
                 self.assertTrue(all(row["hardware_output"] is False for row in rows[:-1]))
+                if prepare:
+                    self.assertEqual(rows[0]["phase"], "prepare_preview")
+                    self.assertEqual(rows[1]["phase"], "policy")
+                    self.assertTrue(rows[-1]["policy_started"])
                 if not use_bundle:
                     np.testing.assert_allclose(rows[0]["applied_rad"][3:5], [.023, .030])
                     np.testing.assert_allclose(rows[0]["goal_rad"][3:5], [.008, .0128])

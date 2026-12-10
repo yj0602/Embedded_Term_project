@@ -224,6 +224,10 @@ def ready_path(start, check):
                 goal_tcp_xyz_m=points[-1].tolist(), min_tcp_z_m=float(min(xyz[2] for xyz in points)))
 
 
+def ready_feedback(joints):
+    return dict(measured_rad=list(joints), max_ready_error_rad=float(np.max(np.abs(READY_RAD - joints))))
+
+
 def run_ready(io, check, *, execute=False, clock=time.monotonic):
     path = None
     final = {}
@@ -232,8 +236,7 @@ def run_ready(io, check, *, execute=False, clock=time.monotonic):
         nonlocal path
         if path is None:
             path = ready_path(joint.value, check)
-        final.update(measured_rad=list(joint.value),
-                     max_ready_error_rad=float(np.max(np.abs(READY_RAD - joint.value))))
+        final.update(ready_feedback(joint.value))
         if not execute or final["max_ready_error_rad"] <= READY_TOL_RAD:
             raise StopIteration
         return READY_RAD, {}
