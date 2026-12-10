@@ -229,11 +229,33 @@ python3 -B -m pick_place_sac.ros_policy_candidate stream --actions /tmp/pickplac
 
 Action 순서는 XYZ, Wrist Roll, Wrist Flex, 그리퍼다. 그리퍼 `+1`은 열기, `-1`은 닫기이며 `0`은 중간 개도를 요청한다. 예제의 마지막 두 행은 한 주기씩만 요청하므로 전 범위 개폐 시험은 같은 행을 여러 주기 반복한다. Dry-run에서는 새 실측 및 전송 목표를 읽어 후보를 표시한다. 토크가 꺼져 전송 목표가 없으면 실측 자세를 사용한다. 마지막 로그의 `torque_off_confirmed`를 확인한다. 통신 장애로 PC에서 확인할 수 없으면 Jetson의 `disarmed` 또는 `stop_unconfirmed`를 직접 확인한다.
 
-SAC 번들과 큐브 검출기가 준비되면 PC에서 입력만 `stream --bundle policies/sensor36_final`로 바꾼다. 첫 Action에는 유효한 큐브 검출과 관절 속도가 필요하다. 발행 전에는 같은 명령을 Dry-run으로 확인한다. 다른 번들을 쓰면 Jetson에도 같은 제어 YAML을 배치하고 드라이버의 `--diagnostic-control <번들의 policy_control.yaml>`로 지정한다.
+SAC 번들과 큐브 검출기가 준비되면 PC에서 입력만 `stream --bundle policies/sensor36_v11g_sac`로 바꾼다. 첫 Action에는 유효한 큐브 검출과 관절 속도가 필요하다. 발행 전에는 같은 명령을 Dry-run으로 확인한다. 이 번들의 `policy_control.yaml`은 기존 정책과 동일하다.
 
 PC가 유일한 보호 드라이버의 `armed` 상태를 확인한 뒤 시작에 실패하면 토크 해제를 요청하고 Jetson의 확인 결과를 출력한다. PC가 ROS 연결이나 드라이버 상태 자체를 확인할 수 없으면 Jetson 터미널에서 `disarmed` 또는 `stop_unconfirmed` 상태를 직접 확인한다.
 
 PC는 마지막 실제 관측을 40 ms 주기에서 재사용할 수 있다. Jetson은 Week9의 20 Hz 관측, 30 Hz 보간, 속도·가속 레지스터 3000/30을 사용한다. 관절 속도는 Week9 설정과 학습에 사용한 상한 중 작은 값으로 제한한다. 진단용 0.008 rad 증분과 0.10 rad/s는 정책 모드에서 사용하지 않는다. 추종 감시의 축별 기준은 해당 속도로 관측 한 주기와 보간 한 주기 동안 움직일 수 있는 각도에 엔코더 한 틱을 더한 값이다. 로컬에서 새 엔코더 값이 들어올 때만 누적 오차를 평가한다.
+
+### 공식 준비 자세로 이동
+
+관절 순서는 `shoulder_pan`, `shoulder_lift`, `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper`다. 목표는 `[0, -0.767, 1.515, 0, 0, 0.2] rad`이며 TCP는 약 `[225, 0, 15] mm`다. 실물 영점과 회전 방향을 Week9 설정 및 관절 피드백과 대조한다. 빈손에서 실물 작업판, 팔 링크, 카메라와 케이블의 여유를 확인한다.
+
+`--ready-pose`는 실측 자세에서 관절 경로를 샘플링해 TCP 제한과 MuJoCo 모델의 이동 링크·작업판 접촉을 검사한다. 실물 여유는 현장에서 따로 확인한다. 기존 보호 세션의 증분과 20초 가동 창을 적용하므로 작업공간 안의 준비 자세 근처에서 시작한다.
+
+```bash
+# Jetson — 기존 arm_io 하나를 종료한 뒤, source_code에서
+python3 -B -m pick_place_sac.arm_io_feedback --diagnostic --action-session
+
+# PC — source_code에서 실측 자세 기반 경로 검사
+python3 -B -m pick_place_sac.robot_action_diagnostic --live --ready-pose
+
+# Jetson 별도 터미널 — 경로 확인 후 실행 직전에 토크 ON
+ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: true}'
+
+# PC — 감독 하에 보호 세션으로 이동
+python3 -B -m pick_place_sac.robot_action_diagnostic --live --ready-pose --execute
+```
+
+`status: settled`와 `torque_off_confirmed: true`를 확인한다. 자세가 처질 수 있으므로 토크 해제와 드라이버 전환 후 실측 관절값을 다시 확인한다. 준비 자세를 유지하면 Jetson의 진단 드라이버를 종료하고 8절의 `--policy-control`로 전환한다. PC에서는 `stream --bundle policies/sensor36_v11g_sac --duration 3`으로 먼저 Dry-run을 한다.
 
 ### 작업공간 진입
 

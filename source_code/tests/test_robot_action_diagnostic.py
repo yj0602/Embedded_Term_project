@@ -20,7 +20,8 @@ from pick_place_sac.diagnostic_protocol import (
 )
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.robot_action_diagnostic import (
-    ENCODER_TICK_RAD, Feedback, RosDiagnostic, plan_action, run_once, run_sequence, write_measurement_csv,
+    ENCODER_TICK_RAD, READY_RAD, Feedback, RosDiagnostic, plan_action, ready_path_checker, ready_source,
+    run_once, run_sequence, write_measurement_csv,
 )
 from pick_place_sac.ros_policy_candidate import run_stream
 from pick_place_sac.real_robot_ik import ARM_TARGET_LEAD_RAD, tcp_pose
@@ -394,6 +395,26 @@ class RobotActionDiagnosticTests(unittest.TestCase):
         self.assertAlmostEqual(rows[1]["joint_target_rad"][4] - rows[0]["joint_target_rad"][4], STEP_RAD)
         np.testing.assert_allclose(rows[2]["joint_target_rad"], rows[1]["joint_target_rad"])
         self.assertGreater(rows[3]["joint_target_rad"][5], Q[5])
+
+    def test_ready_pose_uses_guard_and_stops_on_lost_feedback_or_tracking(self):
+        for fault in (None, "sensor_loss", "frozen"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.driver._measured = READY_RAD + [0., .027, -.035, 0., 0., 0.]
+                self.driver._diag_action_session = True
+                self.arm()
+                self.driver._commanded = self.driver._measured.copy()
+                transport = LocalTransport(self.driver, self.clock, fault=fault)
+                result = run_sequence(transport, ready_source(ready_path_checker(self.profile)), self.profile,
+                                      emit=lambda _: None, clock=self.clock.monotonic)
+                self.assertTrue(result["torque_off_confirmed"])
+                if fault is None:
+                    self.assertEqual(result["status"], "settled", result)
+                    np.testing.assert_allclose(self.driver._measured, READY_RAD, atol=TRACK_TOL_RAD)
+                    self.assertGreater(transport.commands, 1)
+                else:
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertEqual(transport.commands, 1, result)
 
     def test_sequence_stops_after_a_failed_action_without_sending_the_rest(self):
         self.driver._diag_action_session = True

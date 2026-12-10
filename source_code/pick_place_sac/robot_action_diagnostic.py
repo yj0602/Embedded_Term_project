@@ -22,6 +22,73 @@ from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPI
 DISCOVERY_TIMEOUT_S = 8.
 STOP_CONFIRM_S = 1.
 ENCODER_TICK_RAD = 2. * np.pi / 4096  # Week9 STS3215 configuration
+READY_RAD = np.array([0., -.767, 1.515, 0., 0., .2])
+
+
+def ready_path_checker(profile):
+    """Check TCP bounds and moving-link contact with the modeled worktable."""
+    import mujoco
+    from .env import PickPlaceEnv
+
+    with PickPlaceEnv() as env:
+        model = env.model
+    data = mujoco.MjData(model)
+    joints = [model.joint(name) for name in JOINT_NAMES]
+    indices = [int(joint.qposadr[0]) for joint in joints]
+    moving_root = int(joints[0].bodyid[0])
+    floor = model.geom("floor").id
+
+    def check(pose):
+        tcp = validate_pose(pose, profile)
+        data.qpos[indices] = pose
+        mujoco.mj_fwdPosition(model, data)
+        for contact in data.contact:
+            a, b = contact.geom
+            if floor not in (a, b) or contact.dist > 0:
+                continue
+            body = model.geom_bodyid[b if a == floor else a]
+            while body and body != moving_root:
+                body = model.body_parentid[body]
+            if body == moving_root:
+                raise ValueError("ready_pose_modeled_worktable_contact")
+        return tcp
+
+    return check
+
+
+def ready_path(start, check):
+    start = np.asarray(start, dtype=float)
+    points = [check(start)]
+    steps = max(1, int(np.ceil(np.max(np.abs(READY_RAD - start)) / STEP_RAD)))
+    # Sample both the endpoints and midpoints of the bounded joint path.
+    for fraction in np.linspace(0., 1., 2 * steps + 1)[1:]:
+        points.append(check(start + (READY_RAD - start) * fraction))
+    return dict(start_tcp_xyz_m=points[0].tolist(), goal_tcp_xyz_m=points[-1].tolist(),
+                min_tcp_z_m=float(min(point[2] for point in points)))
+
+
+def ready_source(check):
+    checked = False
+
+    def next_goal(measured, applied):
+        nonlocal checked
+        measured, applied = np.asarray(measured), np.asarray(applied)
+        if not checked:
+            ready_path(measured, check)
+            checked = True
+        check(measured)
+        if (np.max(np.abs(READY_RAD - measured)) <= TRACK_TOL_RAD
+                and np.max(np.abs(READY_RAD - applied)) <= ACK_TOL_RAD):
+            return None
+        error = READY_RAD - applied
+        if np.max(np.abs(error)) <= ACK_TOL_RAD:
+            raise ValueError("ready_pose_not_reached_in_feedback")
+        goal = applied + error * min(1., STEP_RAD / np.max(np.abs(error)))
+        for pose in (applied, (applied + goal) * .5, (measured + goal) * .5, goal):
+            check(pose)
+        return "ready_pose", goal
+
+    return next_goal
 
 
 def plan_action(kind, values, measured, prior, profile):
@@ -49,6 +116,10 @@ def plan_action(kind, values, measured, prior, profile):
                     joint_delta_rad=(goal - prior).tolist(), start_tcp_xyz_m=xyz.tolist(),
                     requested_tcp_xyz_m=clipped.tolist(), candidate_tcp_xyz_m=tcp.tolist())
     validate_goal(prior, measured, prior, profile)
+    if kind == "ready_pose":
+        validate_goal(values, measured, prior, profile)
+        return dict(policy_action=None, joint_target_rad=values.tolist(),
+                    start_tcp_xyz_m=validate_pose(measured, profile).tolist())
     if kind == "joint_ticks":
         name, ticks = values
         axis = JOINT_NAMES.index(name)
@@ -523,6 +594,13 @@ def run_live(args, kind, values, profile, measurement_csv=None):
     try:
         node = rclpy.create_node("term_robot_action_diagnostic")
         io = RosDiagnostic(node, rclpy.spin_once, args.execute, record_samples=measurement_csv is not None)
+        if kind == "ready_pose":
+            check = ready_path_checker(profile)
+            if args.execute:
+                return run_sequence(io, ready_source(check), profile)
+            joint, _, _ = wait_snapshot(io, False, profile, time.monotonic)
+            return dict(status="dry_run", hardware_output=False, goal_rad=READY_RAD.tolist(),
+                        **ready_path(joint.value, check))
         if kind == "workspace_entry" and args.execute:
             def next_entry(joint, _prior):
                 tcp = validate_pose(joint, profile, entry_x_min=ENTRY_X_MIN_M)
@@ -569,6 +647,8 @@ def main():
                         help="Move one joint by signed encoder ticks within the diagnostic step limit")
     action.add_argument("--workspace-entry", action="store_const", const=True,
                         help="Move inward from just below the workspace X minimum, with wrist and gripper held")
+    action.add_argument("--ready-pose", action="store_const", const=True,
+                        help="Move to the official SAC start pose using the guarded action session")
     args = parser.parse_args()
     if args.execute and not args.live:
         parser.error("--execute requires --live and the guarded Jetson driver")
@@ -576,7 +656,7 @@ def main():
         parser.error("--csv requires --live --joint-ticks")
     kind, values = next((name, getattr(args, name)) for name in
                         ("action", "action_sequence", "xyz", "roll", "roll_rad", "flex", "gripper", "workspace_entry",
-                         "joint_ticks")
+                         "joint_ticks", "ready_pose")
                         if getattr(args, name) is not None)
     try:
         profile = Profile.load(args.control)
@@ -593,6 +673,9 @@ def main():
             result = run_live(args, kind, values, profile)
         elif kind == "action_sequence":
             result = preview_sequence(values, args.joint_rad, args.joint_rad, profile)
+        elif kind == "ready_pose":
+            result = dict(status="dry_run", hardware_output=False, goal_rad=READY_RAD.tolist(),
+                          **ready_path(args.joint_rad, ready_path_checker(profile)))
         else:
             result = plan_action(kind, values, args.joint_rad, args.joint_rad, profile)
             result.update(mode="diagnostic", status="dry_run", hardware_output=False, prior_source="supplied_pose")
