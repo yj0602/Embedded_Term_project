@@ -2,10 +2,12 @@
 
 import argparse
 from dataclasses import replace
+from functools import lru_cache
 import json
 from pathlib import Path
 import signal
 import time
+from xml.etree import ElementTree
 
 import numpy as np
 import yaml
@@ -20,6 +22,7 @@ TARGET_TOPIC = "/joint_targets"
 TORQUE_SERVICE = "/robot/set_torque"
 COMM_TIMEOUT_S = .5
 DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_v11g_sac/policy_control.yaml"
+ROBOT_MODEL = Path(__file__).resolve().parents[1] / "models/robot.xml"
 
 # STS registers 40–66 cover torque, goal position, present position and moving.
 STS_TORQUE_ENABLE = 40
@@ -121,36 +124,65 @@ class AppliedTargetBus:
         self.bus.close()
 
 
+def _model_pose(node):
+    pos = np.fromstring(node.get("pos", "0 0 0"), sep=" ")
+    quat = np.fromstring(node.get("quat", "1 0 0 0"), sep=" ")
+    w, *xyz = quat / np.linalg.norm(quat)
+    axis = np.asarray(xyz)
+    # MuJoCo quaternions are wxyz. Return the transformed basis vectors as rows.
+    basis = np.eye(3)
+    cross = np.cross(axis, basis)
+    return pos, basis + 2 * np.cross(axis, cross + w * basis)
+
+
+@lru_cache(maxsize=1)
+def _jaw_geometry():
+    """Read the two Week9 meshes once without loading MuJoCo on Jetson."""
+    model = ElementTree.parse(ROBOT_MODEL).getroot()
+    wrist = model.find(".//body[@name='gripper']")
+    moving_jaw = wrist.find("body[@name='moving_jaw_so101_v1']")
+    mesh_dir = ROBOT_MODEL.parent / model.find("compiler").get("meshdir")
+    triangle = np.dtype([("normal", "<f4", 3), ("vertices", "<f4", (3, 3)), ("attribute", "<u2")])
+
+    def vertices(link, name):
+        geom = link.find(f"geom[@mesh='{name}']")
+        pos, basis = _model_pose(geom)
+        data = (mesh_dir / f"{name}.stl").read_bytes()
+        count = int.from_bytes(data[80:84], "little")
+        if count == 0 or len(data) != 84 + triangle.itemsize * count:
+            raise ValueError(f"Invalid Week9 STL: {name}")
+        points = np.frombuffer(data, dtype=triangle, offset=84)["vertices"].reshape(-1, 3)
+        if not np.isfinite(points).all():
+            raise ValueError(f"Nonfinite Week9 STL vertices: {name}")
+        return np.unique(points, axis=0) @ basis + pos
+
+    return (vertices(wrist, "wrist_roll_follower_so101_v1"),
+            vertices(moving_jaw, "moving_jaw_so101_v1"), *_model_pose(moving_jaw))
+
+
 class WorktableClearance:
-    """Calibrated lower finger surfaces in the course FK's TCP frame."""
+    """Compare the Week9 jaw geometry against a measured safe Z plane."""
 
-    # Moving jaw hinge from robot.xml, expressed in the course TCP frame.
-    _wrist_to_tcp = FIXED_TRANSFORMS[-1]
-    _pivot_tcp = _wrist_to_tcp[:3, :3].T @ (np.array([.0202, .0188, -.0234]) - _wrist_to_tcp[:3, 3])
+    def __init__(self, safe_z_mm):
+        if not np.isfinite(safe_z_mm):
+            raise ValueError("Worktable Z must be finite")
+        self.safe_z_m = safe_z_mm / 1000.
+        self.fixed, self.moving, self.hinge_pos, self.hinge_basis = _jaw_geometry()
 
-    def __init__(self, calibration):
-        if calibration["frame_id"] != "base_link":
-            raise ValueError("Worktable calibration must use base_link")
-        self.table_z = float(calibration["worktable_z_m"])
-        self.margin = float(calibration["clearance_m"])
-        self.reference = float(calibration["moving_jaw_reference_rad"])
-        self.fixed = np.asarray(calibration["fixed_tip_points_tcp_m"], dtype=float)
-        moving = np.asarray(calibration["moving_tip_points_tcp_m"], dtype=float)
-        if (not np.isfinite([self.table_z, self.margin, self.reference]).all() or self.margin <= 0
-                or any(p.ndim != 2 or p.shape[1] != 3 or len(p) == 0 or not np.isfinite(p).all()
-                       for p in (self.fixed, moving))):
-            raise ValueError("Worktable calibration needs finite 3D finger points and a positive clearance")
-        self.moving_from_pivot = moving - self._pivot_tcp
+    def lowest_z(self, joints, xyz, orientation):
+        wrist_to_tcp = FIXED_TRANSFORMS[-1]
+        wrist_up = wrist_to_tcp[:3, :3] @ orientation[2]
+        wrist_z = xyz[2] - wrist_to_tcp[:3, 3] @ wrist_up
+        jaw = transform_xyz_rpy((0., 0., 0.), (0., 0., joints[5]))[:3, :3]
+        moving_up = jaw.T @ (self.hinge_basis @ wrist_up)
+        fixed_z = np.min(np.einsum("ij,j->i", self.fixed, wrist_up))
+        moving_z = self.hinge_pos @ wrist_up + np.min(np.einsum("ij,j->i", self.moving, moving_up))
+        return wrist_z + min(fixed_z, moving_z)
 
     def check(self, joints, xyz, orientation):
-        # The moving jaw rotates about the negative Y axis of the course TCP.
-        jaw = transform_xyz_rpy((0., 0., 0.), (0., self.reference - joints[5], 0.))[:3, :3]
-        moving = self.moving_from_pivot @ jaw.T + self._pivot_tcp
-        lowest = min(np.min(self.fixed @ orientation[2]), np.min(moving @ orientation[2]))
-        clearance = xyz[2] + lowest - self.table_z
-        if not np.isfinite(clearance) or clearance < self.margin:
-            raise ValueError(f"fingertip_worktable_clearance: {clearance * 1000:.2f} mm"
-                             f" (minimum {self.margin * 1000:.2f} mm)")
+        clearance = self.lowest_z(joints, xyz, orientation) - self.safe_z_m
+        if not np.isfinite(clearance) or clearance <= 0.:
+            raise ValueError(f"fingertip_worktable_clearance: {clearance * 1000:.2f} mm to safe plane")
 
 
 class ArmWatchdogMixin:
@@ -178,7 +210,7 @@ class ArmWatchdogMixin:
             if not low <= angle <= high:
                 raise ValueError(f"{name} actuator target outside joint limits")
         if self._worktable is None:
-            raise ValueError("worktable_calibration_required")
+            raise ValueError("worktable_z_required")
         self._worktable.check(sent, xyz, orientation)
         if not np.array_equal(self._measured, sent):
             self._worktable.check(self._measured, *tcp_pose(self._measured))
@@ -262,16 +294,16 @@ def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control", type=Path, default=DEFAULT_CONTROL,
                         help="Policy control YAML for the TCP workspace")
-    parser.add_argument("--worktable-calibration", type=Path,
-                        help="Measured table and fingertip geometry JSON. Required to enable torque.")
+    parser.add_argument("--worktable-z-mm", type=float, metavar="Z_MM",
+                        help="Safe Z plane in base_link mm: highest measured board Z plus site clearance.")
     options, ros_args = parser.parse_known_args(args)
     workspace = yaml.safe_load(options.control.read_text(encoding="utf-8"))["tcp_workspace_m"]
     worktable = None
-    if options.worktable_calibration is not None:
+    if options.worktable_z_mm is not None:
         try:
-            worktable = WorktableClearance(json.loads(options.worktable_calibration.read_text(encoding="utf-8")))
-        except (OSError, KeyError, TypeError, ValueError) as exc:
-            parser.error(f"Invalid worktable calibration: {exc}")
+            worktable = WorktableClearance(options.worktable_z_mm)
+        except (OSError, ValueError, AttributeError, ElementTree.ParseError) as exc:
+            parser.error(f"Cannot configure worktable check: {exc}")
 
     import rclpy
     from ament_index_python.packages import get_package_share_directory
@@ -298,7 +330,7 @@ def main(args=None):
         bus = AppliedTargetBus(FeetechBus(config), config.joint_names)
         node = ArmIo(bus, config, workspace=workspace, worktable=worktable)
         if worktable is None:
-            node.get_logger().warning("Feedback only: pass --worktable-calibration to enable torque")
+            node.get_logger().warning("Feedback only: pass --worktable-z-mm to enable torque")
         publisher = node.create_publisher(JointState, APPLIED_TARGET_TOPIC, 10)
 
         def publish(positions):

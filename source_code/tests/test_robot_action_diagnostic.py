@@ -106,9 +106,7 @@ class LocalWeek9:
         class Driver(ArmWatchdogMixin, course):
             pass
 
-        table = WorktableClearance(dict(frame_id="base_link", worktable_z_m=-.10, clearance_m=.001,
-                                        moving_jaw_reference_rad=.2, fixed_tip_points_tcp_m=[[0., 0., 0.]],
-                                        moving_tip_points_tcp_m=[[0., 0., 0.]]))
+        table = WorktableClearance(-100.)
         self.driver = Driver(self.bus, config, workspace=self.control["tcp_workspace_m"], worktable=table)
         self.driver._read_and_publish()
         self.next_read = self.clock.seconds + 1. / config.publish_hz
@@ -235,19 +233,19 @@ class Week9ControlTests(unittest.TestCase):
         io = LocalWeek9(self)
         check = io.driver._worktable
         io.driver._worktable = None
-        with self.assertRaisesRegex(RuntimeError, "worktable_calibration_required"):
+        with self.assertRaisesRegex(RuntimeError, "worktable_z_required"):
             io.set_torque(True)
         io.driver._worktable = check
-        table_z = tcp_pose(io.bus.q)[0][2]
-        check.table_z = table_z
+        start_tip_z = check.lowest_z(io.bus.q, *tcp_pose(io.bus.q))
+        check.safe_z_m = start_tip_z
         with self.assertRaisesRegex(RuntimeError, "fingertip_worktable_clearance"):
             io.set_torque(True)
         self.assertFalse(io.bus.enabled)
         self.assertEqual(len(io.bus.writes), 0)
 
-        ready_z = tcp_pose(READY_RAD)[0][2]
-        self.assertGreater(table_z, ready_z)
-        check.table_z = (table_z + ready_z) / 2 - check.margin
+        ready_tip_z = check.lowest_z(READY_RAD, *tcp_pose(READY_RAD))
+        self.assertGreater(start_tip_z, ready_tip_z)
+        check.safe_z_m = (start_tip_z + ready_tip_z) / 2
         io.set_torque(True)
         for _ in range(18):
             io.send_target(READY_RAD)
@@ -260,16 +258,29 @@ class Week9ControlTests(unittest.TestCase):
             sent = io.bus._sent_positions(raw)
             check.check(sent, *tcp_pose(sent))
 
-    def test_clearance_rotates_moving_finger_with_the_measured_opening(self):
-        moving = WorktableClearance._pivot_tcp + [0., 0., -.02]
-        check = WorktableClearance(dict(frame_id="base_link", worktable_z_m=0., clearance_m=.001,
-                                        moving_jaw_reference_rad=.2, fixed_tip_points_tcp_m=[[0., 0., 0.]],
-                                        moving_tip_points_tcp_m=[moving]))
-        xyz = [0., 0., -moving[2]]
-        with self.assertRaisesRegex(ValueError, "fingertip_worktable_clearance"):
-            check.check(READY_RAD, xyz, np.eye(3))
-        opened = READY_RAD + [0., 0., 0., 0., 0., 1.]
-        check.check(opened, xyz, np.eye(3))
+    def test_week9_jaw_heights_match_mujoco_at_different_openings_and_tilts(self):
+        import mujoco
+        from pick_place_sac.env import PickPlaceEnv
+
+        check = WorktableClearance(-5.)
+        with PickPlaceEnv() as env:
+            model, data = env.model, env.data
+            joints = [int(model.joint(name).qposadr[0]) for name in JOINT_NAMES]
+            meshes = [model.mesh(name).id for name in ("wrist_roll_follower_so101_v1", "moving_jaw_so101_v1")]
+            for offset in ([0.] * 6, [0., .02, -.03, .9, .2, -.145], [0., 0., 0., 1., -.4, .35]):
+                with self.subTest(offset=offset):
+                    q = READY_RAD + offset
+                    data.qpos[joints] = q
+                    mujoco.mj_fwdPosition(model, data)
+                    heights = []
+                    for mesh in meshes:
+                        geom = np.flatnonzero(model.geom_dataid == mesh)[0]
+                        i = model.mesh_vertadr[mesh]
+                        vertices = model.mesh_vert[i:i + model.mesh_vertnum[mesh]]
+                        heights.append(np.min(vertices @ data.geom_xmat[geom].reshape(3, 3)[2]
+                                              + data.geom_xpos[geom][2]))
+                    base_z = data.site("baseframe").xpos[2]
+                    self.assertAlmostEqual(check.lowest_z(q, *tcp_pose(q)), min(heights) - base_z, places=5)
 
     def test_watchdog_stops_on_command_loss_and_rejects_further_motion(self):
         io = LocalWeek9(self)
