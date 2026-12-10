@@ -119,6 +119,88 @@ python3 -B -m pick_place_sac.robot_action_diagnostic --live --xyz 0 0 0.2
 
 기본 진단 목표 증분은 관절별 최대 `0.008 rad`다. 5틱 시험에서 Wrist Roll 이동이 관측되지 않은 경우 PC에서 `--live --wrist-roll-rad 0.016`으로 Dry-run을 비교할 수 있다. 이 옵션은 직전 전송 목표를 기준으로 부호 있는 rad 증분을 요청한다. 담당자가 빈손 상태와 여유를 확인한 뒤에만 같은 명령에 `--execute`를 붙인다. 상한은 `±0.032 rad`이며, Jetson은 다른 다섯 축의 목표가 그대로일 때만 확대를 허용한다. 일반 `--wrist-roll`과 SAC Action의 기본 증분은 기존대로 적용한다.
 
-목표 도달은 버스 전송 목표 오차 `0.002 rad`와 엔코더 추종 오차 `0.004 rad`를 모두 확인한다. 타임아웃에서도 확인된 마지막 전송·실측 위치와 Wrist Roll 최대 관측 이동량을 비교할 수 있다. 드라이버의 명령 보간은 최대 `0.10 rad/s`이며 실제 모터 속도는 실측한다. Jetson은 상태 메시지로 발급한 일회용 토큰을 자체 단조 시계 기준 `200 ms` 동안 받는다. 만료된 토큰, 이미 사용한 토큰, 이전 토크 세션의 토큰은 목표나 heartbeat에 사용할 수 없다. PC는 같은 토픽에서 수신한 메시지의 순서를 소스 타임스탬프로 확인하고, 보관 시간은 PC 로컬 수신 시각으로 잰다.
+목표 도달은 요청값과 양자화된 전송 목표의 차이 `0.002 rad`, 실측 위치와 같은 전송 목표의 차이 `0.004 rad`를 확인한다. 타임아웃에서도 마지막 전송·실측 위치와 Wrist Roll 최대 관측 이동량을 비교할 수 있다. 드라이버의 명령 보간은 최대 `0.10 rad/s`이며 실제 모터 속도는 실측한다. Jetson은 상태 메시지로 발급한 일회용 토큰을 자체 단조 시계 기준 `200 ms` 동안 받는다. 만료된 토큰, 이미 사용한 토큰, 이전 토크 세션의 토큰은 목표나 heartbeat에 사용할 수 없다. PC는 같은 토픽에서 수신한 메시지의 순서를 소스 타임스탬프로 확인하고, 보관 시간은 PC 로컬 수신 시각으로 잰다.
 
 Jetson 로컬 타이머는 관절 읽기 `200 ms`, heartbeat `250 ms`, 목표 `750 ms`, 활성화 대기 `20 s`의 한계를 적용한다. PC는 목표 도달 또는 오류 뒤 heartbeat를 중지한다. Jetson은 남은 목표를 삭제하고 버스에 토크 해제를 요청한 뒤, 여섯 서보의 토크 해제 레지스터를 모두 확인한다. PC 통신이 단절되어도 Jetson 소프트웨어가 동작 중이면 이 절차는 계속된다. Jetson 전원·프로세스 장애, 직렬 버스 고장, 기계적 처짐은 현장의 독립 정지 수단과 지지가 필요하다. 실제 장비에서 watchdog 시간과 정지 거동을 확인한 후 사용한다.
+
+## 7. 직접 Action 연속 실행
+
+PC의 `actions.json`에 실행 순서대로 Action을 넣는다. 배열은 기존 `[ΔX, ΔY, ΔZ, Δroll, Δflex, gripper_target]` 순서의 정규화된 6D Action이다. 특정 축만 시험할 때는 `xyz`, `roll`, `flex`, `gripper` 중 하나를 지정한다. 단독 Wrist Roll에는 `{"roll_rad": 0.016}`처럼 기존 단독 한계 내 rad 증분도 사용할 수 있다.
+
+```json
+[
+  {"xyz": [0, 0, 0.2]},
+  {"roll_rad": 0.016},
+  {"flex": -0.1},
+  {"gripper": "open"},
+  [0, 0, 0, 0, 0, -1]
+]
+```
+
+양쪽에서 같은 코드·제어 YAML과 기존 ROS 2 환경을 사용한다. 먼저 6절의 위치·작업공간·토크 OFF를 확인한다. Jetson에서 기존 드라이버를 종료한 뒤, 프로젝트의 `source_code`에서 연속 목표 모드를 시작한다.
+
+```bash
+# Jetson
+python3 -B -m pick_place_sac.arm_io_feedback --diagnostic --action-session
+
+# PC, 같은 ROS_DOMAIN_ID에서 조회 및 Dry-run
+ros2 topic echo --once /robot/diagnostic_status std_msgs/msg/String
+python3 -B -m pick_place_sac.robot_action_diagnostic --live --action-sequence actions.json
+```
+
+Dry-run은 현재 자세에서 각 입력의 후보를 독립 계산한다. 실제 연속 실행은 이전 목표가 도달한 뒤의 실측 관절·전송 목표로 다음 Action을 계산한다. 빈손과 팔 지지 상태를 확인한 담당자가 6절의 토크 서비스를 한 번 활성화한 뒤 다음 명령을 실행한다.
+
+```bash
+# PC, 승인된 실제 실행
+python3 -B -m pick_place_sac.robot_action_diagnostic --live --action-sequence actions.json --execute
+```
+
+토크는 세션 내 Action 사이에 유지된다. Jetson이 Week9 보간 종료와 엔코더 추종을 확인하면 PC는 그 판정과 새 피드백을 받아 다음 입력으로 진행한다. 로그의 `encoder_target_changed`가 false이면 양자화 후 같은 목표를 유지한 것이다. 그리퍼 시작 위치가 정책 목표 범위 밖이면서 관절 한계 안이면, 기존 증분 한계로 범위 안쪽에 접근할 수 있다.
+
+기존 20초 가동 창과 목표별 750 ms 타임아웃을 적용한다. 입력 소진 또는 오류 때 PC가 토크 해제를 요청하고, 통신이 끊기면 Jetson watchdog이 처리한다. 마지막 JSONL 줄에서 `torque_off_confirmed`를 확인한다. 회차별 출력에는 Action, 요청·전송·실측 관절, 실측 FK의 TCP와 추종 오차가 들어간다. 회차 사이 토크 해제 후 팔이 처졌으면 팔을 물리적으로 지지한 상태에서 다시 유효한 준비 자세를 확인한다.
+
+이 세션은 목표별 도달을 기다리는 진단용이다. [40 ms 연속 정책 제어](#8-40-ms-연속-정책-제어)는 별도 실행 모드에서 사용한다.
+
+### 실습과의 차이
+
+| 실습 | 재사용하거나 구분한 동작 |
+| --- | --- |
+| Week4 | `/joint_states`의 `JointState`와 `/get_joint_state`의 `Trigger`로 통신을 검증했다. 현재 드라이버는 Week9의 `/real/joint_states`와 PC 수신 시각을 이용한다. |
+| Week5 | `/joint_targets`와 `/safety/torque_enable`, 20 Hz 상태 및 30 Hz 위치 보간, 속도/가속 레지스터 3000/30이다. 관절별 목표를 현재 명령에서 보간하는 동작을 Week9 드라이버로 유지한다. |
+| Week6 | `/target_pose`와 Boolean `/gripper_open`을 사용한다. 위치 IK 허용 잔차는 20 mm, 그리퍼는 0/0.8 rad, 상태/제어는 50/100 Hz, 레지스터는 32767/50이다. 프로젝트는 6D Action의 연속 그리퍼 0.055–0.55 rad와 기존 1 mm IK를 사용한다. |
+| Week9 | `/joint_targets`와 `/robot/set_torque`, 20/30 Hz, 목표 유지 재전송 10 Hz, 레지스터 3000/30이다. 실제 드라이버와 현재 자세를 먼저 기록하는 토크 활성화를 그대로 사용한다. 프로젝트 진단은 별도 목표 토픽, 관절 증분 0.008 rad와 Roll 단독 0.032 rad, 보간 상한 0.10 rad/s 및 토크 레지스터 확인을 적용한다. |
+
+0.016 rad 요청에 실측 이동이 0.00614 rad 항목으로 끝났다면 차이는 약 0.00986 rad다. 현재 0.004 rad 추종 허용 범위 밖이며 엔코더 반올림만으로 설명되지 않는다. 이 사례와 일부 XYZ 축의 추종 부족은 통과시키지 않는다. 실제 개체의 최소 응답 증분과 부하별 정착 시간은 실물에서 측정한다.
+
+## 8. 40 ms 연속 정책 제어
+
+6절의 빈손·팔 지지·작업공간 점검과 ROS 설정을 적용한다. 두 장비의 `source_code`에서 실행한다.
+
+```bash
+# Jetson. 기존 드라이버를 종료한 뒤 시작
+python3 -B -m pick_place_sac.arm_io_feedback --policy-control
+
+# PC. 관절 위치와 Jetson의 disarmed 상태 확인
+ros2 topic echo --once /real/joint_states sensor_msgs/msg/JointState
+ros2 topic echo --once /robot/diagnostic_status std_msgs/msg/String
+cat > /tmp/pickplace-actions.json <<'JSON'
+[[0,0,0.1,0,0,1],
+ [0,0,0,0.1,0,1],
+ [0,0,0,0,-0.1,1],
+ [0,0,0,0,0,-1],
+ [0,0,0,0,0,1]]
+JSON
+python3 -B -m pick_place_sac.ros_policy_candidate stream --actions /tmp/pickplace-actions.json
+
+# Jetson의 별도 터미널. 담당자가 승인한 뒤 토크 활성화
+ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: true}'
+
+# PC. 실제 빈손 시험
+python3 -B -m pick_place_sac.ros_policy_candidate stream --actions /tmp/pickplace-actions.json --execute
+```
+
+Action 순서는 XYZ, Wrist Roll, Wrist Flex, 그리퍼다. 그리퍼 `+1`은 열기, `-1`은 닫기이며 `0`은 중간 개도를 요청한다. 예제의 마지막 두 행은 한 주기씩만 요청하므로 전 범위 개폐 시험은 같은 행을 여러 주기 반복한다. Dry-run에서는 새 실측 및 전송 목표를 읽어 후보를 표시한다. 토크가 꺼져 전송 목표가 없으면 실측 자세를 사용한다. 마지막 로그의 `torque_off_confirmed`를 확인한다. 통신 장애로 PC에서 확인할 수 없으면 Jetson의 `disarmed` 또는 `stop_unconfirmed`를 직접 확인한다.
+
+SAC 번들과 큐브 검출기가 준비되면 PC에서 입력만 `stream --bundle policies/sensor36_final`로 바꾼다. 첫 Action에는 유효한 큐브 검출과 관절 속도가 필요하다. 발행 전에는 같은 명령을 Dry-run으로 확인한다. 다른 번들을 쓰면 Jetson에도 같은 제어 YAML을 배치하고 드라이버의 `--diagnostic-control <번들의 policy_control.yaml>`로 지정한다.
+
+PC는 마지막 실제 관측을 40 ms 주기에서 재사용할 수 있다. Jetson은 Week9의 20 Hz 관측, 30 Hz 보간, 속도·가속 레지스터 3000/30을 사용한다. 관절 속도는 Week9 설정과 학습에 사용한 상한 중 작은 값으로 제한한다. 진단용 0.008 rad 증분과 0.10 rad/s는 정책 모드에서 사용하지 않는다. 추종 감시의 축별 기준은 해당 속도로 관측 한 주기와 보간 한 주기 동안 움직일 수 있는 각도에 엔코더 한 틱을 더한 값이다. 로컬에서 새 엔코더 값이 들어올 때만 누적 오차를 평가한다.

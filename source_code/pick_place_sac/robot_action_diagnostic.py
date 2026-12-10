@@ -1,4 +1,4 @@
-"""Preview or explicitly send one bounded, policy-free Action diagnostic."""
+"""Preview or execute bounded diagnostic Actions without loading a policy."""
 
 import argparse
 from dataclasses import dataclass
@@ -12,7 +12,7 @@ from .action_mapping import action_steps, rate_limited_targets, validate_action
 from .diagnostic_protocol import (
     ACK_TOL_RAD, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, DRIVER_NAME, FEEDBACK_TIMEOUT_S, HEARTBEAT_PERIOD_S,
     HEARTBEAT_TOPIC, PERIOD_S, STATUS_TOPIC, STEP_RAD, TARGET_TOPIC, TRACK_TOL_RAD, Profile,
-    WRIST_ROLL_INDEX, WRIST_ROLL_STEP_MAX_RAD, validate_goal,
+    WRIST_ROLL_INDEX, WRIST_ROLL_STEP_MAX_RAD, target_errors, validate_goal,
 )
 from .real_robot_ik import preview_target, tcp_pose
 from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, joint_message_record
@@ -89,13 +89,14 @@ class Feedback:
 
 
 class RosDiagnostic:
-    def __init__(self, node, spin_once, execute):
+    def __init__(self, node, spin_once, execute, *, observe_joint=None):
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Header, String
         from std_srvs.srv import SetBool
 
         self.node, self.spin_once = node, spin_once
+        self.observe_joint = observe_joint
         self.joint_type, self.header_type = JointState, Header
         self.latest = {}
         sensors = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -116,6 +117,8 @@ class RosDiagnostic:
     def receive_joint(self, message, topic):
         record = joint_message_record(message, topic, self.node.get_clock().now().nanoseconds)
         self.cache_sample(topic, record["source_stamp_ns"], record["joint_position_rad"])
+        if self.observe_joint is not None and topic == JOINT_TOPIC:
+            self.observe_joint(record)
 
     def receive_status(self, message):
         try:
@@ -139,8 +142,8 @@ class RosDiagnostic:
             return None
         return sample
 
-    def spin(self):
-        self.spin_once(self.node, timeout_sec=.02)
+    def spin(self, timeout=.02):
+        self.spin_once(self.node, timeout_sec=timeout)
 
     def only_guarded_driver(self):
         endpoints = self.node.get_subscriptions_info_by_topic(TARGET_TOPIC)
@@ -165,7 +168,7 @@ class RosDiagnostic:
             self.torque_client.call_async(self.torque_request(data=False))
 
 
-def wait_snapshot(io, execute, profile, clock):
+def wait_snapshot(io, execute, profile, clock, *, action_session=False, policy_control=False):
     deadline = clock() + DISCOVERY_TIMEOUT_S
     while clock() < deadline:
         io.spin()
@@ -181,8 +184,12 @@ def wait_snapshot(io, execute, profile, clock):
             raise ValueError("driver_control_profile_mismatch")
         if state.get("state") == "stop_unconfirmed":
             raise ValueError("driver_stop_unconfirmed")
+        if bool(state.get("policy_control")) != policy_control:
+            raise ValueError("PC and Jetson disagree on --policy-control mode")
         if state.get("state") != "armed" or joint is None or applied is None:
             continue
+        if action_session and state.get("action_session") is not True:
+            raise ValueError("Jetson driver requires --action-session")
         if state.get("session") and state.get("ticket"):
             return joint, applied, state
     raise ValueError("startup_timeout_waiting_for_feedback_or_armed_driver")
@@ -199,9 +206,10 @@ def await_stop(io, session, clock):
     return False, "jetson_stop_status_unavailable"
 
 
-def track_target(io, goal, ticket, sent_at, session, clock, result):
+def track_target(io, goal, ticket, sent_at, session, clock, result, *, action_session=False):
     until = sent_at + COMMAND_TIMEOUT_S
     heartbeat_at = sent_at
+    heartbeat_ticket = None
     while clock() < until:
         io.spin()
         now = clock()
@@ -214,9 +222,9 @@ def track_target(io, goal, ticket, sent_at, session, clock, result):
                 or status.value.get("session") != session):
             raise ValueError("guarded_driver_unavailable_or_stopped")
         acknowledged = status.value.get("accepted_ticket") == ticket
+        next_ticket = status.value.get("ticket")
         if acknowledged and min(joint.arrival, applied.arrival) > sent_at:
-            write_error = np.abs(np.asarray(applied.value) - goal)
-            tracking_error = np.abs(np.asarray(joint.value) - goal)
+            write_error, tracking_error = target_errors(goal, joint.value, applied.value)
             movement = abs(joint.value[WRIST_ROLL_INDEX] - result["measured_rad"][WRIST_ROLL_INDEX])
             result.update(
                 last_measured_rad=list(joint.value), last_transmitted_rad=list(applied.value),
@@ -224,10 +232,14 @@ def track_target(io, goal, ticket, sent_at, session, clock, result):
                 max_tracking_error_rad=float(np.max(tracking_error)),
                 wrist_roll_peak_movement_rad=float(max(result.get("wrist_roll_peak_movement_rad", 0.), movement)),
             )
-            if np.max(write_error) <= ACK_TOL_RAD and np.max(tracking_error) <= TRACK_TOL_RAD:
-                return joint.value
-        if now >= heartbeat_at and acknowledged and status.value.get("ticket"):
-            io.heartbeat(status.value["ticket"])
+            ready = not action_session or (
+                status.value.get("ready_for_target") is True and next_ticket and next_ticket != heartbeat_ticket
+            )
+            if ready and np.max(write_error) <= ACK_TOL_RAD and np.max(tracking_error) <= TRACK_TOL_RAD:
+                return joint, applied, status.value
+        if now >= heartbeat_at and acknowledged and next_ticket and next_ticket != heartbeat_ticket:
+            io.heartbeat(next_ticket)
+            heartbeat_ticket = next_ticket
             heartbeat_at = now + HEARTBEAT_PERIOD_S
     raise ValueError("command_timeout_without_settled_feedback")
 
@@ -251,7 +263,8 @@ def run_once(io, kind, values, profile, *, execute=False, clock=time.monotonic):
         result["hardware_output"] = True
         ticket = state["ticket"]
         io.send_target(goal.tolist(), ticket)
-        result["measured_after_rad"] = track_target(io, goal, ticket, sent_at, session, clock, result)
+        joint, _, _ = track_target(io, goal, ticket, sent_at, session, clock, result)
+        result["measured_after_rad"] = joint.value
         result["status"] = "settled"
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         result["reason"] = str(exc)
@@ -266,6 +279,90 @@ def run_once(io, kind, values, profile, *, execute=False, clock=time.monotonic):
     return result
 
 
+def print_step(row):
+    print(json.dumps(row, allow_nan=False), flush=True)
+
+
+def run_sequence(io, next_action, profile, *, emit=print_step, clock=time.monotonic):
+    """Get (kind, values) from the latest measured/applied joints until the source returns None."""
+    session = None
+    row = None
+    summary = dict(status="blocked", steps_completed=0, hardware_output=False)
+    try:
+        joint, applied, state = wait_snapshot(io, True, profile, clock, action_session=True)
+        session = state["session"]
+        while (item := next_action(joint.value, applied.value)) is not None:
+            plan = plan_action(*item, joint.value, applied.value, profile)
+            goal = np.asarray(plan["joint_target_rad"])
+            row = dict(step=summary["steps_completed"] + 1, action=plan["policy_action"],
+                       joint_target_rad=goal.tolist(), measured_rad=list(joint.value),
+                       tcp_xyz_m=plan["start_tcp_xyz_m"])
+            sent_at = clock()
+            summary["hardware_output"] = True
+            prior = applied.value
+            io.send_target(goal.tolist(), state["ticket"])
+            joint, applied, state = track_target(io, goal, state["ticket"], sent_at, session, clock, row.copy(),
+                                                 action_session=True)
+            tcp, _ = tcp_pose(joint.value)
+            emit(dict(row, measured_rad=list(joint.value), tcp_xyz_m=tcp.tolist(),
+                      applied_rad=list(applied.value),
+                      tracking_error_rad=(np.asarray(applied.value) - joint.value).tolist(),
+                      encoder_target_changed=not np.array_equal(prior, applied.value)))
+            row = None
+            summary["steps_completed"] += 1
+        summary["status"] = "settled"
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+        summary["reason"] = str(exc)
+        if row is not None:
+            sample = io.read(JOINT_TOPIC)
+            applied = io.read(APPLIED_TARGET_TOPIC)
+            if sample is not None:
+                tcp, _ = tcp_pose(sample.value)
+                row.update(measured_rad=list(sample.value), tcp_xyz_m=tcp.tolist())
+                if applied is not None:
+                    row.update(applied_rad=list(applied.value),
+                               tracking_error_rad=(np.asarray(applied.value) - sample.value).tolist())
+            emit(dict(row, reason=str(exc)))
+    finally:
+        if session is not None:
+            io.request_stop()
+            confirmed, reason = await_stop(io, session, clock)
+            summary.update(torque_off_confirmed=confirmed, stop_reason=reason)
+            if not confirmed:
+                summary["status"] = "stop_unconfirmed"
+    return summary
+
+
+def load_sequence(path):
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Action sequence needs a nonempty JSON array")
+    actions = []
+    for row in rows:
+        if isinstance(row, dict) and len(row) == 1:
+            kind, value = next(iter(row.items()))
+            if kind == "xyz":
+                value = validate_action(value, 3)
+            elif kind in ("roll", "flex"):
+                value = float(validate_action([value], 1)[0])
+            elif kind == "roll_rad":
+                value = float(validate_action([value / WRIST_ROLL_STEP_MAX_RAD], 1)[0]) * WRIST_ROLL_STEP_MAX_RAD
+            elif kind != "gripper" or value not in ("open", "close"):
+                raise ValueError("Use xyz, roll, roll_rad, flex or gripper for an individual axis")
+        else:
+            kind, value = "action", validate_action(row, 6)
+        actions.append((kind, value))
+    return actions
+
+
+def preview_sequence(actions, measured, prior, profile):
+    for step, (kind, values) in enumerate(actions, 1):
+        row = plan_action(kind, values, measured, prior, profile)
+        print_step(dict(step=step, action=row["policy_action"], joint_target_rad=row["joint_target_rad"],
+                        measured_rad=row["measured_rad"], tcp_xyz_m=row["start_tcp_xyz_m"]))
+    return dict(status="dry_run", hardware_output=False, previews=len(actions), pose_advanced=False)
+
+
 def run_live(args, kind, values, profile):
     import rclpy
     from rclpy.executors import ExternalShutdownException
@@ -275,6 +372,12 @@ def run_live(args, kind, values, profile):
     try:
         node = rclpy.create_node("term_robot_action_diagnostic")
         io = RosDiagnostic(node, rclpy.spin_once, args.execute)
+        if kind == "action_sequence":
+            if args.execute:
+                actions = iter(values)
+                return run_sequence(io, lambda _joint, _prior: next(actions, None), profile)
+            joint, applied, _ = wait_snapshot(io, False, profile, time.monotonic)
+            return preview_sequence(values, joint.value, joint.value if applied is None else applied.value, profile)
         return run_once(io, kind, values, profile, execute=args.execute)
     except (KeyboardInterrupt, ExternalShutdownException):
         return dict(mode="diagnostic", status="interrupted", hardware_output="unconfirmed" if args.execute else False)
@@ -294,6 +397,7 @@ def main():
     parser.add_argument("--execute", action="store_true", help="Approve one bounded movement on a guarded Jetson driver")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--action", type=float, nargs=6, metavar="A", help="Normalized XYZ, roll, flex, gripper target")
+    action.add_argument("--action-sequence", type=Path, help="JSON list of actions for one guarded session")
     action.add_argument("--xyz", type=float, nargs=3, metavar="A", help="Move the TCP with wrist and gripper held")
     action.add_argument("--wrist-roll", dest="roll", type=float, metavar="A", help="Move only the wrist-roll joint")
     action.add_argument("--wrist-roll-rad", dest="roll_rad", type=float, metavar="RAD",
@@ -303,12 +407,17 @@ def main():
     args = parser.parse_args()
     if args.execute and not args.live:
         parser.error("--execute requires --live and the guarded Jetson driver")
-    kind, values = next((name, getattr(args, name)) for name in ("action", "xyz", "roll", "roll_rad", "flex", "gripper")
+    kind, values = next((name, getattr(args, name)) for name in
+                        ("action", "action_sequence", "xyz", "roll", "roll_rad", "flex", "gripper")
                         if getattr(args, name) is not None)
     try:
         profile = Profile.load(args.control)
+        if kind == "action_sequence":
+            values = load_sequence(values)
         if args.live:
             result = run_live(args, kind, values, profile)
+        elif kind == "action_sequence":
+            result = preview_sequence(values, args.joint_rad, args.joint_rad, profile)
         else:
             result = plan_action(kind, values, args.joint_rad, args.joint_rad, profile)
             result.update(mode="diagnostic", status="dry_run", hardware_output=False, prior_source="supplied_pose")

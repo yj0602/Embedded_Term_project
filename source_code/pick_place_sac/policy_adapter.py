@@ -216,10 +216,10 @@ class PolicyRobotDryRun(RobotDryRun):
         self.observation.inner.reset()
         self.hold_reference = None
 
-    def preview(self, frame):
+    def preview(self, frame, *, action_only=False):
         self.current_frame = frame
         calls = self.policy.calls
-        result = super().preview(frame)
+        result = super().preview(frame, action_only=action_only)
         result["policy_kind"] = self.policy.kind
         result["approach_axis_source"] = self.approach
         # A blocked frame skips predict; a student history then lags the robot by one period.

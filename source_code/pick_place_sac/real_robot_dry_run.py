@@ -90,7 +90,7 @@ class RobotDryRun:
         self.assume_stationary_hold = assume_stationary_hold
         self.hold_reference = None
 
-    def preview(self, frame):
+    def preview(self, frame, *, action_only=False):
         result = {
             "mode": "real_robot_replay", "hardware_output": False, "contract": CONTRACT,
             "stamp_ns": frame.stamp_ns, "pose_stamp_ns": frame.pose_stamp_ns,
@@ -154,6 +154,9 @@ class RobotDryRun:
                     "inference_ms": (time.perf_counter() - start) * 1000}
         after_inference = time.perf_counter()
         result.update(action=action.tolist(), inference_ms=(after_inference - start) * 1000)
+        if action_only:
+            result["status"] = "action"
+            return result
         try:
             candidate = preview_target(action, frame.tcp_xyz_m, prior, self.limits, self.config, self.preview_period_s)
         except np.linalg.LinAlgError as exc:

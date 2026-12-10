@@ -1,5 +1,7 @@
 import json
 from dataclasses import replace
+from pathlib import Path
+import runpy
 import sys
 from types import SimpleNamespace
 import unittest
@@ -11,10 +13,12 @@ from pick_place_sac.arm_io_feedback import AppliedTargetBus
 from pick_place_sac.diagnostic_arm import DiagnosticArmMixin
 from pick_place_sac.diagnostic_protocol import (
     ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, DEFAULT_CONTROL, HEARTBEAT_TIMEOUT_S, HEARTBEAT_TOPIC, STATUS_TOPIC,
-    STEP_RAD, TARGET_TOPIC, TICKET_TIMEOUT_S, WRIST_ROLL_STEP_MAX_RAD, Profile,
+    SPEED_RAD_S, STEP_RAD, TARGET_TOPIC, TICKET_TIMEOUT_S, TRACK_TOL_RAD, WRIST_ROLL_STEP_MAX_RAD,
+    Profile, target_errors, validate_goal,
 )
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
-from pick_place_sac.robot_action_diagnostic import Feedback, RosDiagnostic, plan_action, run_once
+from pick_place_sac.robot_action_diagnostic import Feedback, RosDiagnostic, plan_action, run_once, run_sequence
+from pick_place_sac.ros_policy_candidate import run_stream
 
 
 Q = np.array([0., -.7671, 1.5153, 0., 0., .2])
@@ -45,6 +49,10 @@ class FakeBus:
         self.last_read_s = clock.monotonic()
         self.write_failed = self.fail_write = self.fail_stop = self.enabled = False
         self.disable_count = self.write_count = 0
+
+    @staticmethod
+    def _sent_positions(positions):
+        return np.asarray(positions).copy()
 
     def write_goal(self, _goal):
         if self.fail_write:
@@ -325,6 +333,243 @@ class RobotActionDiagnosticTests(unittest.TestCase):
                 self.assertEqual(self.driver._diag_reason, "diagnostic_step_limit")
                 self.assertFalse(self.driver.forwarded)
                 self.assertFalse(self.bus.enabled)
+
+    def test_sequence_uses_fresh_state_and_keeps_torque_until_finished(self):
+        self.driver._diag_action_session = True
+        self.arm()
+        transport = LocalTransport(self.driver, self.clock)
+        inputs = iter([("roll", .1), ("roll", .1), ("xyz", [0., 0., 0.]), ("gripper", "open")])
+        rows = []
+
+        def next_action(joint, applied):
+            self.assertTrue(self.bus.enabled)
+            np.testing.assert_allclose(joint, applied)
+            return next(inputs, None)
+
+        result = run_sequence(transport, next_action, self.profile, emit=rows.append, clock=self.clock.monotonic)
+        self.assertEqual(result["status"], "settled")
+        self.assertTrue(result["torque_off_confirmed"])
+        self.assertEqual(result["steps_completed"], 4)
+        self.assertEqual(self.bus.disable_count, 1)
+        self.assertAlmostEqual(rows[1]["joint_target_rad"][4] - rows[0]["joint_target_rad"][4], STEP_RAD)
+        np.testing.assert_allclose(rows[2]["joint_target_rad"], rows[1]["joint_target_rad"])
+        self.assertGreater(rows[3]["joint_target_rad"][5], Q[5])
+
+    def test_sequence_stops_after_a_failed_action_without_sending_the_rest(self):
+        self.driver._diag_action_session = True
+        self.arm()
+        transport = LocalTransport(self.driver, self.clock)
+        inputs = iter([("roll", .1), ("xyz", [0.1, 0., 0.]), ("gripper", "open")])
+        with patch("pick_place_sac.robot_action_diagnostic.preview_target",
+                   return_value=SimpleNamespace(targets_rad=None, reason="ik_rejected")):
+            result = run_sequence(transport, lambda *_: next(inputs, None), self.profile,
+                                  emit=lambda _: None, clock=self.clock.monotonic)
+        self.assertEqual(result["reason"], "ik_rejected")
+        self.assertEqual(result["steps_completed"], 1)
+        self.assertEqual(transport.commands, 1)
+        self.assertTrue(result["torque_off_confirmed"])
+
+    def test_gripper_outside_policy_bounds_can_step_inward_but_not_outward(self):
+        for start, mode, direction in ((.8, "close", -1), (0., "open", 1)):
+            q = Q.copy()
+            q[-1] = start
+            plan = plan_action("gripper", mode, q, q, self.profile)
+            self.assertAlmostEqual(plan["joint_delta_rad"][-1], direction * STEP_RAD)
+            wrong = q.copy()
+            wrong[-1] -= direction * STEP_RAD
+            with self.assertRaisesRegex(ValueError, "diagnostic_gripper_limit"):
+                validate_goal(wrong, q, q, self.profile)
+
+    def week09_fixture(self):
+        directory = Path(__file__).resolve().parents[2] / "reference_labs/week09/source_code"
+        if not (directory / "arm_io.py").is_file():
+            self.skipTest("Optional Week9 reference checkout is unavailable")
+        hardware = runpy.run_path(str(directory / "hardware_interface.py"))
+        config = hardware["load_joint_config"](str(directory / "joints.yaml"))
+        servo = hardware["FeetechBus"].__new__(hardware["FeetechBus"])
+        servo.config = config
+        services = SimpleNamespace(SetBool=SimpleNamespace(Request=SimpleNamespace, Response=SimpleNamespace))
+        with patch.dict(sys.modules, {
+            "week09_fixture.hardware_interface": SimpleNamespace(
+                FeetechBus=type(servo), JointConfig=type(config), load_joint_config=hardware["load_joint_config"]),
+            "ament_index_python.packages": SimpleNamespace(get_package_share_directory=Mock()),
+            "rclpy": Mock(), "rclpy.node": SimpleNamespace(Node=object),
+            "rclpy.executors": SimpleNamespace(ExternalShutdownException=RuntimeError),
+            "std_srvs.srv": services,
+        }):
+            course = runpy.run_path(str(directory / "arm_io.py"), run_name="week09_fixture.arm_io")
+        driver_step = course["ArmIoNode"]._control_step
+        driver_step.__globals__["time"] = self.clock
+        return config, AppliedTargetBus(servo, JOINT_NAMES)._sent_positions, course["ArmIoNode"]
+
+    def test_actual_week09_ramp_with_encoder_quantization_and_lag(self):
+        config, self.bus._sent_positions, course = self.week09_fixture()
+        self.driver._diag_action_session = True
+        self.driver._config = replace(config, max_vel_rad_s=dict.fromkeys(JOINT_NAMES, SPEED_RAD_S))
+        self.driver._config.clock = self.clock
+        self.driver._last_write_time = 0.
+        self.arm()
+        self.driver._measured = np.asarray(self.bus._sent_positions(Q))
+        self.driver._commanded = self.driver._measured.copy()
+        writes = []
+        self.bus.write_positions = lambda positions, speed, acceleration: writes.append(
+            (np.asarray(positions), speed, acceleration))
+        transport = LocalTransport(self.driver, self.clock, fault="quantized_lag")
+        actual_spin = transport.spin
+        start = self.driver._measured.copy()
+        last_update = self.clock.monotonic()
+        lag_ticks = 2
+
+        def spin():
+            nonlocal last_update
+            self.clock.seconds += 1. / config.control_hz - .02
+            actual_spin()
+            if self.clock.monotonic() - last_update >= 1. / config.publish_hz and writes and self.bus.enabled:
+                sent = self.bus._sent_positions(writes[-1][0])
+                self.driver._measured = np.asarray(sent)
+                if abs(sent[4] - start[4]) > .0031:
+                    self.driver._measured[4] -= lag_ticks * (2 * np.pi / config.ticks_per_rev)
+                last_update = self.clock.monotonic()
+
+        transport.spin = spin
+        send = transport.send_target
+
+        def send_after_delay(goal, ticket):
+            spin()
+            spin()
+            send(goal, ticket)
+
+        transport.send_target = send_after_delay
+        read = transport.read
+        transport.read = lambda topic: (
+            Feedback(self.clock.now().nanoseconds, self.clock.monotonic(), self.bus._sent_positions(writes[-1][0]))
+            if topic == APPLIED_TARGET_TOPIC and writes and self.bus.enabled else read(topic)
+        )
+        rows = []
+        with patch.object(FakeCourseArm, "_control_step", course._control_step), patch.object(
+            FakeCourseArm, "_on_target", course._on_target
+        ):
+            actions = iter([("roll", .001), ("roll", .1), ("xyz", [0, 0, .1]),
+                            ("flex", -.1), ("gripper", "open")])
+            result = run_sequence(transport, lambda *_: next(actions, None), self.profile,
+                                  emit=rows.append, clock=self.clock.monotonic)
+        self.assertEqual(result["status"], "settled")
+        self.assertTrue(result["torque_off_confirmed"])
+        self.assertEqual(len(rows), 5)
+        self.assertFalse(rows[0]["encoder_target_changed"])
+        self.assertEqual({(speed, accel) for _, speed, accel in writes}, {(3000, 30)})
+        self.assertLessEqual(np.max(np.abs(np.diff([start, *(q for q, _, _ in writes)], axis=0))),
+                             SPEED_RAD_S / config.control_hz + 1e-10)
+        tick = 2 * np.pi / config.ticks_per_rev
+        raw, measured, sent = (start + [0, 0, 0, 0, ticks * tick, 0] for ticks in (5.52, 3, 6))
+        self.assertLess(abs(raw[4] - measured[4]), TRACK_TOL_RAD)
+        self.assertGreater(target_errors(raw, measured, sent)[1][4], TRACK_TOL_RAD)
+
+    def test_policy_stream_with_week09_ramp_quantization_and_watchdog(self):
+        for fault in (None, "frozen", "communication_loss", "sensor_loss", "expired_ticket"):
+            with self.subTest(fault=fault):
+                self.clock.seconds = 100.
+                config, quantize, course = self.week09_fixture()
+                config.clock = self.clock
+                bus = FakeBus(self.clock)
+                bus._sent_positions = quantize
+                driver = FakeGuardedDriver(bus, config, profile=self.profile, policy_control=True)
+                driver._last_write_time = self.clock.monotonic()
+                driver._on_set_torque(SimpleNamespace(data=True), SimpleNamespace())
+                start = np.asarray(quantize(Q))
+                driver._measured = start.copy()
+                driver._commanded = start.copy()
+                writes, received, measurements, status, rows, sent_at = [], [], [], [], [], []
+                servo = start.copy()
+                next_read = next_control = self.clock.monotonic()
+                latency = .075 if fault != "expired_ticket" else TICKET_TIMEOUT_S + .01
+
+                def write(positions, speed, acceleration):
+                    bus.check_target(positions, quantize(positions))
+                    writes.append((np.array(positions), speed, acceleration))
+
+                bus.write_positions = write
+
+                def spin(timeout=.02):
+                    nonlocal next_read, next_control, servo
+                    deadline = self.clock.monotonic() + timeout
+                    while min(next_read, next_control, received[0][0] if received else np.inf) <= deadline:
+                        event = min(next_read, next_control, received[0][0] if received else np.inf)
+                        self.clock.seconds = event
+                        if next_read == event:
+                            next_read += 1. / config.publish_hz
+                            if fault != "sensor_loss" or not writes:
+                                bus.last_read_s = event
+                                if writes and bus.enabled and fault != "frozen":
+                                    # A servo sample follows the transmitted goal with a two-tick residual.
+                                    target = np.asarray(quantize(writes[-1][0]))
+                                    tick = 2 * np.pi / config.ticks_per_rev
+                                    servo = target - np.clip(target - servo, -2 * tick, 2 * tick)
+                                driver._measured = np.asarray(quantize(servo))
+                                measurements.append(Feedback(self.clock.now().nanoseconds, event, driver._measured))
+                        if next_control == event:
+                            next_control += 1. / config.control_hz
+                            driver._control_step()
+                            status.append(Feedback(driver.status["stamp_ns"], event, driver.status))
+                        if received and received[0][0] == event:
+                            _, message = received.pop(0)
+                            driver._on_diagnostic_target(message)
+                    self.clock.seconds = deadline
+
+                def read(topic):
+                    if fault == "communication_loss" and writes:
+                        return None
+                    messages = {JOINT_TOPIC: measurements, STATUS_TOPIC: status, APPLIED_TARGET_TOPIC: measurements}[topic]
+                    if messages and self.clock.monotonic() - messages[-1].arrival <= .2:
+                        return messages[-1]
+
+                def send(goal, ticket):
+                    sent_at.append(self.clock.monotonic())
+                    received.append((self.clock.monotonic() + latency, command(
+                        self.clock.now().nanoseconds + 100_000_000, goal, ticket=ticket)))
+
+                def stop():
+                    if fault != "communication_loss":
+                        driver._on_set_torque(SimpleNamespace(data=False), SimpleNamespace())
+
+                transport = SimpleNamespace(spin=spin, read=read, send_target=send, only_guarded_driver=lambda: True,
+                                            request_stop=stop)
+                hold = float(np.interp(start[-1], self.profile.control["gripper_target_rad"], [-1., 1.]))
+                direct = [
+                    [0, 0, .1, 0, 0, hold], [0, 0, 0, .3, 0, hold],
+                    [0, 0, 0, 0, -.2, hold], [0, 0, 0, 0, 0, 1.], [0, 0, 0, 0, 0, -1.],
+                ]
+                actions = iter(direct if fault is None else [[0, 0, 0, 1., 0, hold]] * 40)
+                with patch.object(FakeCourseArm, "_control_step", course._control_step), patch.object(
+                    FakeCourseArm, "_on_target", course._on_target
+                ):
+                    result = run_stream(transport, self.profile, lambda *_: next(actions), execute=True,
+                                        emit=rows.append, clock=self.clock.monotonic, duration=2.)
+                if fault is None:
+                    self.assertEqual(result["reason"], "completed")
+                    self.assertEqual(result["commands_sent"], len(direct))
+                    self.assertTrue(result["torque_off_confirmed"])
+                    np.testing.assert_allclose(np.diff(sent_at), .04)
+                    self.assertLess(len({tuple(row["measured_rad"]) for row in rows[:-1]}), len(direct))
+                    self.assertTrue(any(max(row["tracking_error_rad"]) > TRACK_TOL_RAD for row in rows[:-1]))
+                    self.assertEqual({(speed, accel) for _, speed, accel in writes}, {(3000, 30)})
+                    max_steps = np.array([config.max_vel_rad_s[name] for name in JOINT_NAMES]) / config.control_hz
+                    self.assertTrue(np.all(np.abs(np.diff([start, *(q for q, _, _ in writes)], axis=0))
+                                           <= max_steps + 1e-10))
+                    self.assertFalse(bus.enabled)
+                elif fault == "frozen":
+                    self.assertEqual(result["reason"], "policy_tracking_error_growing")
+                    self.assertTrue(result["torque_off_confirmed"])
+                elif fault == "expired_ticket":
+                    self.assertEqual(result["reason"], "policy_command_accept_timeout")
+                    self.assertIsNone(driver._diag_accepted_ticket)
+                elif fault == "sensor_loss":
+                    self.assertEqual(result["reason"], "joint_feedback_timeout")
+                    self.assertTrue(result["torque_off_confirmed"])
+                else:
+                    self.assertFalse(result["torque_off_confirmed"])
+                    self.assertEqual(driver._diag_reason, "heartbeat_timeout")
+                    self.assertFalse(bus.enabled)
 
     def test_serial_failure_latches_stop_unconfirmed_and_prevents_rearming(self):
         self.arm()

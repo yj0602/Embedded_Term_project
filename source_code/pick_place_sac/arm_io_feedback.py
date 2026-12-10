@@ -27,6 +27,7 @@ class AppliedTargetBus:
         self.report = None
         self.last_read_s = None
         self.write_failed = False
+        self.check_target = None
 
     def _emit(self, positions):
         if self.report is not None:
@@ -79,13 +80,16 @@ class AppliedTargetBus:
 
     def write_positions(self, positions, speed, acceleration):
         try:
+            sent = self._sent_positions(positions)
+            if self.check_target is not None:
+                self.check_target(positions, sent)
             self.bus.write_positions(positions, speed, acceleration)
         except Exception:
             self.write_failed = True
             self._emit(None)
             raise
         self.write_failed = False
-        self._emit(self._sent_positions(positions))
+        self._emit(sent)
 
     def enable_torque_at_current_pose(self, speed, acceleration):
         try:
@@ -109,11 +113,16 @@ class AppliedTargetBus:
 
 def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--diagnostic", action="store_true", help="Use the guarded one-shot diagnostic topics")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--diagnostic", action="store_true", help="Use the guarded one-shot diagnostic topics")
+    modes.add_argument("--policy-control", action="store_true", help="Accept guarded 40 ms policy targets")
+    parser.add_argument("--action-session", action="store_true", help="Allow sequential targets in one diagnostic session")
     parser.add_argument("--diagnostic-control", type=Path, help="Control YAML shared with the diagnostic client")
     options, ros_args = parser.parse_known_args(args)
-    if options.diagnostic_control is not None and not options.diagnostic:
-        parser.error("--diagnostic-control requires --diagnostic")
+    if options.diagnostic_control is not None and not (options.diagnostic or options.policy_control):
+        parser.error("--diagnostic-control requires --diagnostic or --policy-control")
+    if options.action_session and not options.diagnostic:
+        parser.error("--action-session requires --diagnostic")
 
     import rclpy
     from ament_index_python.packages import get_package_share_directory
@@ -125,7 +134,7 @@ def main(args=None):
 
     driver_type = ArmIoNode
     kwargs = {}
-    if options.diagnostic:
+    if options.diagnostic or options.policy_control:
         from .diagnostic_arm import DiagnosticArmMixin
         from .diagnostic_protocol import DEFAULT_CONTROL, Profile, SPEED_RAD_S
 
@@ -134,12 +143,21 @@ def main(args=None):
 
         driver_type = DiagnosticArmIo
         kwargs["profile"] = Profile.load(options.diagnostic_control or DEFAULT_CONTROL)
+        kwargs["action_session"] = options.action_session
+        kwargs["policy_control"] = options.policy_control
     rclpy.init(args=ros_args)
     bus = node = None
     try:
         share = Path(get_package_share_directory("week09_mujoco_ros"))
         config = load_joint_config(str(share / "config" / "joints.yaml"))
-        if options.diagnostic:
+        if options.policy_control:
+            from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S
+
+            config = replace(config, max_vel_rad_s={
+                name: min(config.max_vel_rad_s[name], speed)
+                for name, speed in zip(config.joint_names, DRIVER_SPEED_LIMITS_RAD_S, strict=True)
+            })
+        elif options.diagnostic:
             config = replace(config, max_vel_rad_s={
                 name: min(speed, SPEED_RAD_S) for name, speed in config.max_vel_rad_s.items()
             })

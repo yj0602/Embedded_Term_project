@@ -141,6 +141,29 @@ class CandidateLoopTest(unittest.TestCase):
         self.assertEqual(stale_target["reasons"], ["applied_target_stale"])
         self.assertNotIn("joint_target_rad", stale_target)
 
+    def test_stream_policy_reuses_real_velocity_across_40ms_ticks_with_clock_offset(self):
+        loop = CandidateLoop(BUNDLE, receipt_age=True)
+        skew = 100_000_000
+        for elapsed, roll in ((0, 0.), (50_000_000, .002)):
+            position = Q.copy()
+            position[4] = roll
+            loop.ingest_feedback({
+                **joint(BASE + skew + elapsed, q=position), "received_ros_ns": BASE + elapsed,
+            })
+        loop._set_target(BASE + skew + 60_000_000, BASE + 60_000_000, Q)
+        loop.ingest_cube(cube(BASE + 58_000_000), BASE + 60_000_000)
+        first = loop.tick(BASE + 60_000_000, 60_000_000, mode="policy_stream", action_only=True)
+        second = loop.tick(BASE + 100_000_000, 100_000_000, mode="policy_stream", action_only=True)
+        for row in (first, second):
+            self.assertEqual(row["status"], "action")
+            self.assertTrue(row["vision_valid"])
+            self.assertNotIn("joint_target_rad", row)
+            self.assertEqual(len(row["action"]), 6)
+            self.assertAlmostEqual(row["joint_velocity_rad_s"][4], .04)
+        self.assertEqual(first["stamp_ns"], second["stamp_ns"])
+        stale = loop.tick(BASE + 260_000_000, 260_000_000, mode="policy_stream", action_only=True)
+        self.assertIn("joint_feedback_stale", stale["reasons"])
+
     def test_invalid_actions_and_ik_failure_return_no_joint_candidate(self):
         self.feed()
         for index, action in enumerate(([0.] * 5, [float("nan")] * 6, [1.01] * 6)):

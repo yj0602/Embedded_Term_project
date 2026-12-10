@@ -60,6 +60,10 @@ action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 
 ## ROS 2 후보 출력과 기록 재생
 
+직접 Action 연속 실행은 기존 진단 드라이버의 `--action-session`으로 수행한다. PC는 최신 관절 위치와 전송 목표로 각 Action의 후보를 계산하고, 한 목표의 도달을 확인한 뒤 다음 Action을 읽는다. [연속 실행 절차](REAL_ROBOT_CHECKLIST.md#7-직접-action-연속-실행)
+
+최종 40 ms 실행은 `ros_policy_candidate stream --bundle <경로>`를 사용한다. 동일한 Action Mapping 및 IK 경로에 `--actions <JSON>`으로 직접 입력할 수 있다. 발행은 `--execute`와 Jetson의 토크 활성화가 모두 필요하다. [실행 명령](REAL_ROBOT_CHECKLIST.md#8-40-ms-연속-정책-제어)
+
 정책 없이 Action을 직접 넣는 실물 진단은 `pick_place_sac.robot_action_diagnostic`에서 진행한다. 진단 전용 Jetson 드라이버가 `/robot/diagnostic_joint_targets`의 1회 목표를 처리한다. 앞뒤 상태 확인과 승인 절차는 [실물 진단 절차](REAL_ROBOT_CHECKLIST.md#6-정책-없는-ros-2-단일-action-진단)에 있다.
 
 `pick_place_sac.ros_policy_candidate`는 40 ms Sensor36 정책 묶음을 사용한다. `/real/joint_states`와 `/robot/applied_joint_targets`는 `sensor_msgs/msg/JointState`, `/pickplace/cube`는 `std_msgs/msg/String`이다. 관절 위치와 같은 샘플에서 `base_link` TCP를 계산한다. `--publish-candidates`로 선택하는 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 후보 토픽이다. 기본 출력은 표준 출력의 JSONL이다.

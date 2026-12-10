@@ -8,6 +8,10 @@ Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targ
 
 하드웨어 진단 모드의 1회 관절 목표는 `/robot/diagnostic_joint_targets`의 `sensor_msgs/msg/JointState`로 보낸다. 명령은 여섯 관절의 절대 각도(rad)다. Jetson이 `/robot/diagnostic_status`의 `std_msgs/msg/String`으로 발급한 일회용 토큰을 목표의 `header.frame_id` 또는 `/robot/diagnostic_heartbeat`의 `std_msgs/msg/Header.frame_id`에 넣는다. 이 진단 토픽에서 `frame_id`는 좌표계 이름 대신 토큰을 운반한다. Jetson의 `arm_io_feedback --diagnostic`이 이 인터페이스를 연다.
 
+Jetson의 `--diagnostic --action-session`은 같은 토픽으로 한 세션에 여러 목표를 순차 수락한다. 상태의 `action_session`과 `ready_for_target`은 세션 지원 여부와 다음 목표 수락 가능 여부를 나타낸다. 다음 목표는 직전 목표의 관절 도달 후 수락한다.
+
+최종 정책의 `arm_io_feedback --policy-control`은 같은 목표 토픽과 토크 서비스를 사용한다. 상태의 `policy_control`과 `applied_rad`는 정책 모드와 해당 토큰 발급 시 실제 전송된 관절 목표를 나타낸다. PC는 40 ms 타이머에서 최신 실측과 전송 목표로 Action을 계산한다. Jetson은 발급 순서가 지난 토큰을 거부하고 새 목표가 끊기면 로컬 watchdog으로 토크를 해제한다.
+
 A의 학습 실험도 같은 배열 계약을 사용한다. 동봉된 기존 Dry-run 아카이브와 기본 환경은 기존 제어 프로필을 사용한다. 새 실험 아카이브는 함께 저장된 `policy_control.yaml`과 `run.json`의 실제 유효 증분·주기·지연을 사용한다. 새 아카이브의 Dry-run 및 평가는 설정 해시를 대조한다. C의 실측 주기와 지연은 아직 입력되지 않았다. [실험용 설정과 검증](RL_TRAINING.md)
 
 C의 `real_robot_dry_run`과 MuJoCo는 원본 YAML에서 제어 주기별 유효 증분을 계산한다. `timing.rate_reference_period_s`가 없는 기존 프로필은 YAML의 스텝당 증분을 그대로 사용한다.

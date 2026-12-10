@@ -1,4 +1,4 @@
-"""Run Sensor36 on live ROS 2 feedback or replay JSONL on the same 40 ms schedule."""
+"""Preview, replay, or stream Sensor36 Actions on the 40 ms policy schedule."""
 
 import argparse
 from dataclasses import dataclass
@@ -12,16 +12,20 @@ import numpy as np
 
 from perception.policy_adapter import record_to_cube_detection
 
+from .action_mapping import validate_action
+from .diagnostic_protocol import (
+    DEFAULT_CONTROL, HEARTBEAT_TIMEOUT_S, PERIOD_S, POLICY_TRIAL_S, STATUS_TOPIC, Profile, validate_policy_goal,
+)
 from .observation import CubeDetection
 from .policy_adapter import PolicyRobotDryRun
 from .real_robot_feedback import FeedbackFrame, MAX_CLOCK_LEAD_NS, NS_PER_SECOND, positive_ns, read_jsonl, vector
-from .real_robot_ik import tcp_pose
+from .real_robot_ik import preview_target, tcp_pose
 from .record_robot_feedback import (
     APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, MAX_TARGET_AGE_NS, joint_message_record, ordered_values,
 )
+from .robot_action_diagnostic import RosDiagnostic, await_stop, wait_snapshot
 
 
-PERIOD_S = .04
 PERIOD_NS = round(PERIOD_S * NS_PER_SECOND)
 JOINT_MAX_AGE_NS = 200_000_000
 VELOCITY_MAX_GAP_NS = 150_000_000
@@ -38,10 +42,11 @@ class Sample:
     def age_ms(self, now):
         return (now - self.stamp) / 1e6
 
-    def issue(self, now, limit_ns):
-        if self.stamp > now or self.received > now:
+    def issue(self, now, limit_ns, *, receipt_age=False):
+        stamp = self.received if receipt_age else self.stamp
+        if stamp > now or self.received > now:
             return "future"
-        if now - self.stamp > limit_ns:
+        if now - stamp > limit_ns:
             return "stale"
         return None
 
@@ -63,7 +68,7 @@ class CubeSnapshot:
 class CandidateLoop:
     """Keep timestamped sensor snapshots and reuse the existing no-output policy runner."""
 
-    def __init__(self, bundle, *, assume_stationary_hold=False):
+    def __init__(self, bundle, *, assume_stationary_hold=False, receipt_age=False):
         self.runner = PolicyRobotDryRun(bundle, period_s=PERIOD_S, assume_stationary_hold=assume_stationary_hold)
         if self.runner.policy.kind != "sensor36" or not math.isclose(self.runner.trained_period_s, PERIOD_S, abs_tol=1e-9):
             raise ValueError("A 40 ms Sensor36 policy bundle is required")
@@ -75,6 +80,7 @@ class CandidateLoop:
         self.clock_rewound = False
         self.velocity = self.velocity_source = None
         self.policy_tick_skipped = False
+        self.receipt_age = receipt_age
 
     @staticmethod
     def _joint_vector(record, field):
@@ -90,7 +96,7 @@ class CandidateLoop:
     def ingest_feedback(self, record):
         stamp = positive_ns(record, "source_stamp_ns")
         received = positive_ns(record, "received_ros_ns")
-        if stamp is None or received is None or stamp - received > MAX_CLOCK_LEAD_NS:
+        if stamp is None or received is None or (not self.receipt_age and stamp - received > MAX_CLOCK_LEAD_NS):
             return
         if record.get("topic") == APPLIED_TARGET_TOPIC:
             target = self._joint_vector(record, "joint_position_rad")
@@ -150,7 +156,7 @@ class CandidateLoop:
                                            (self.cube.stamp - self.origin) / NS_PER_SECOND)
         return "fresh"
 
-    def tick(self, now, steady, *, mode):
+    def tick(self, now, steady, *, mode, action_only=False):
         started = time.perf_counter()
         interval = None if self.last_tick_steady is None else (steady - self.last_tick_steady) / 1e6
         clock_paused = self.last_tick_ros == now
@@ -165,7 +171,7 @@ class CandidateLoop:
         if self.joint is None:
             issues.append("joint_feedback_missing")
         else:
-            issue = self.joint.issue(now, JOINT_MAX_AGE_NS)
+            issue = self.joint.issue(now, JOINT_MAX_AGE_NS, receipt_age=self.receipt_age)
             if issue:
                 issues.append(f"joint_feedback_{issue}")
             elif self.joint.value is None:
@@ -179,10 +185,11 @@ class CandidateLoop:
                 mju_mat2Quat(wxyz, rotation.ravel())
                 quaternion = wxyz[[1, 2, 3, 0]]
                 if self.origin is None:
-                    self.origin = self.joint.stamp
+                    self.origin = self.joint.received if self.receipt_age else self.joint.stamp
                     if self.cube is not None and self.cube.value is not None and not self.cube.issue(now, self.cube_max_age_ns):
                         self.origin = min(self.origin, self.cube.stamp)
-        target_issue = "missing" if self.target is None else self.target.issue(now, MAX_TARGET_AGE_NS)
+        target_issue = "missing" if self.target is None else self.target.issue(
+            now, MAX_TARGET_AGE_NS, receipt_age=self.receipt_age)
         if target_issue is None and self.target.value is None:
             target_issue = "invalid"
         if target_issue in ("stale", "future"):
@@ -204,7 +211,7 @@ class CandidateLoop:
             skipped_periods += max(0, round(interval / (PERIOD_S * 1000)) - 1)
         if skipped_periods:
             self.runner.policy.advance_sensor_time(PERIOD_S * skipped_periods)
-        result = self.runner.preview(frame)
+        result = self.runner.preview(frame, action_only=True) if action_only else self.runner.preview(frame)
         self.policy_tick_skipped = not result["policy_called"]
         return dict(
             **{key: value for key, value in result.items() if key != "mode"},
@@ -255,6 +262,173 @@ def replay(loop, feedback, vision):
 
 def print_record(result):
     print(json.dumps(result, allow_nan=False), flush=True)
+
+
+def run_stream(io, profile, next_action, *, execute=False, duration=POLICY_TRIAL_S, limits=None,
+               emit=print_record, clock=time.monotonic):
+    """Use the same measured-TCP/applied-target mapping for every Action source."""
+    session = last_ticket = acknowledged = awaiting_since = None
+    source_done = False
+    reason, confirmed, stop_reason = "completed", None, None
+    sent = steps = 0
+    if limits is None:
+        limits = profile.low, profile.high
+    try:
+        _, _, initial = wait_snapshot(io, execute, profile, clock, policy_control=True)
+        if execute:
+            session = initial["session"]
+        tick = clock()
+        deadline = tick + duration
+        while tick < deadline:
+            while (remaining := tick - clock()) > 0.:
+                io.spin(min(.02, remaining))
+            now = clock()
+            # Preserve the 40 ms grid, skipping missed slots without replaying Actions in a burst.
+            tick += PERIOD_S * (1 + max(0, int((now - tick) / PERIOD_S)))
+            if now >= deadline:
+                break
+            joint = io.read(JOINT_TOPIC)
+            if joint is None:
+                raise ValueError("joint_feedback_timeout")
+            measured = np.asarray(joint.value, dtype=float)
+            if execute:
+                status = io.read(STATUS_TOPIC)
+                if status is None:
+                    raise ValueError("driver_status_timeout")
+                state = status.value
+                if state.get("session") != session or state.get("state") not in ("armed", "active"):
+                    raise ValueError(state.get("reason") or "driver_session_ended")
+                accepted = state.get("accepted_ticket")
+                if accepted != acknowledged:
+                    acknowledged = accepted
+                    awaiting_since = None if accepted == last_ticket else now
+                if awaiting_since is not None and now - awaiting_since >= HEARTBEAT_TIMEOUT_S:
+                    raise ValueError("policy_command_accept_timeout")
+                if source_done and last_ticket == acknowledged:
+                    break
+                ticket = state.get("ticket")
+                if source_done or not ticket or ticket == last_ticket or not state.get("ready_for_target"):
+                    continue
+                applied, prior_stamp = state.get("applied_rad"), status.stamp
+                if vector(applied, len(JOINT_NAMES)) is None:
+                    raise ValueError("invalid_driver_applied_target")
+            else:
+                previous = io.read(APPLIED_TARGET_TOPIC)
+                applied, prior_stamp = ((measured, joint.stamp) if previous is None
+                                        else (previous.value, previous.stamp))
+            prior = np.asarray(applied, dtype=float)
+            try:
+                action = next_action(prior, prior_stamp)
+            except StopIteration:
+                if not execute or last_ticket == acknowledged:
+                    break
+                source_done = True
+                continue
+            if action is None:
+                if not steps:
+                    continue  # Wait for enough real samples to initialize a policy observation.
+                raise ValueError("policy_observation_unavailable")
+            action = validate_action(action, 6)
+            xyz, _ = tcp_pose(measured)
+            preview = preview_target(action, xyz, prior, limits, profile.control, PERIOD_S)
+            goal = preview.targets_rad
+            if goal is None:
+                raise ValueError(preview.reason)
+            validate_policy_goal(goal, measured, prior, profile)
+            if execute:
+                io.send_target(goal.tolist(), ticket)
+                last_ticket = ticket
+                if awaiting_since is None:
+                    awaiting_since = clock()
+                sent += 1
+            steps += 1
+            emit(dict(step=steps, hardware_output=execute, action=action.tolist(), goal_rad=goal.tolist(),
+                      measured_rad=measured.tolist(), applied_rad=prior.tolist(), tcp_xyz_m=xyz.tolist(),
+                      tracking_error_rad=np.abs(prior - measured).tolist(), joint_age_ms=(now - joint.arrival) * 1000.))
+        if not steps:
+            raise ValueError("no_policy_actions_executed")
+        if source_done and last_ticket != acknowledged:
+            status = io.read(STATUS_TOPIC)
+            if status is None or status.value.get("accepted_ticket") != last_ticket:
+                raise ValueError("policy_last_command_unconfirmed")
+    except KeyboardInterrupt:
+        reason = "interrupted"
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+        reason = str(exc)
+    finally:
+        if session is not None:
+            status = io.read(STATUS_TOPIC)
+            if status is None or (status.value.get("session") == session and status.value.get("state") != "disarmed"):
+                io.request_stop()
+            confirmed, stop_reason = await_stop(io, session, clock)
+    result = dict(reason=reason, commands_sent=sent, steps=steps, torque_off_confirmed=confirmed, stop_reason=stop_reason)
+    emit(result)
+    return result
+
+
+def stream(args):
+    import rclpy
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from rclpy.signals import SignalHandlerOptions
+    from std_msgs.msg import String
+
+    loop = None
+    limits = None
+    if args.actions is not None:
+        rows = json.loads(args.actions.read_text(encoding="utf-8"))
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("--actions requires a nonempty JSON array of 6D Actions")
+        actions = iter([validate_action(row, 6) for row in rows])
+        profile = Profile.load(DEFAULT_CONTROL)
+
+        def next_action(_prior, _stamp):
+            return next(actions)
+    else:
+        import torch
+
+        torch.set_num_threads(1)
+        loop = CandidateLoop(args.bundle, receipt_age=True)
+        limits = loop.runner.limits
+        profile = Profile.load(args.bundle / "policy_control.yaml")
+
+        def next_action(prior, stamp):
+            now = node.get_clock().now().nanoseconds
+            if not loop.runner.policy.calls and (
+                loop.cube is None or loop.cube.value is None or loop.cube.issue(now, loop.cube_max_age_ns)
+            ):
+                return None
+            loop._set_target(stamp, now, prior)
+            row = loop.tick(now, time.monotonic_ns(), mode="policy_stream", action_only=True)
+            if row["status"] == "action":
+                return row["action"]
+            if set(row.get("reasons", ())) == {"joint_velocity_unavailable"}:
+                return None
+            raise ValueError(",".join(row.get("reasons", ())) or "policy_action_unavailable")
+
+    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+    node = None
+    try:
+        node = rclpy.create_node("term_sensor36_policy_stream")
+        io = RosDiagnostic(node, rclpy.spin_once, args.execute, observe_joint=None if loop is None else loop.ingest_feedback)
+        if loop is not None:
+            def receive_cube(message):
+                try:
+                    payload = json.loads(message.data)
+                except ValueError:
+                    return
+                if isinstance(payload, dict):
+                    loop.ingest_cube(payload, node.get_clock().now().nanoseconds)
+
+            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            node.create_subscription(String, CUBE_TOPIC, receive_cube, qos)
+        result = run_stream(io, profile, next_action, execute=args.execute, duration=args.duration, limits=limits)
+        return 0 if result["reason"] in ("completed", "interrupted") and (
+            not args.execute or result["torque_off_confirmed"]) else 2
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 def live(loop, *, duration, publish_candidates):
@@ -319,6 +493,12 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     ros = modes.add_parser("live", help="Subscribe to live sensors and log candidates")
     offline = modes.add_parser("replay", help="Replay logs without importing ROS 2")
+    online = modes.add_parser("stream", help="Run direct or SAC Actions at 40 ms (Dry-run by default)")
+    source = online.add_mutually_exclusive_group(required=True)
+    source.add_argument("--actions", type=Path, help="JSON array of normalized six-axis Actions")
+    source.add_argument("--bundle", type=Path, help="Sensor36 SAC policy bundle")
+    online.add_argument("--execute", action="store_true", help="Publish to the armed Jetson policy-control driver")
+    online.add_argument("--duration", type=float, default=POLICY_TRIAL_S)
     for mode in (ros, offline):
         mode.add_argument("--bundle", type=Path, required=True)
         mode.add_argument("--assume-stationary-hold", action="store_true",
@@ -329,10 +509,14 @@ def main():
     offline.add_argument("--vision", type=Path)
     args = parser.parse_args()
 
-    import torch
-
-    torch.set_num_threads(1)
     try:
+        if args.mode == "stream":
+            if not 0. < args.duration <= POLICY_TRIAL_S:
+                parser.error(f"stream duration must be in (0, {POLICY_TRIAL_S:g}] seconds")
+            return stream(args)
+        import torch
+
+        torch.set_num_threads(1)
         loop = CandidateLoop(args.bundle, assume_stationary_hold=args.assume_stationary_hold)
         if args.mode == "live":
             if not math.isfinite(args.duration) or args.duration <= 0:

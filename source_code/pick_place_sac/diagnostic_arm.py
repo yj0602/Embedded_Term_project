@@ -7,8 +7,9 @@ from uuid import uuid4
 import numpy as np
 
 from .diagnostic_protocol import (
-    ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, FEEDBACK_TIMEOUT_S, HEARTBEAT_TIMEOUT_S, TICKET_TIMEOUT_S,
-    HEARTBEAT_TOPIC, STATUS_TOPIC, TARGET_TOPIC, validate_goal,
+    ACK_TOL_RAD, ARM_TIMEOUT_S, COMMAND_TIMEOUT_S, FEEDBACK_TIMEOUT_S, HEARTBEAT_TIMEOUT_S, TICKET_TIMEOUT_S,
+    POLICY_TRIAL_S, TRACK_TOL_RAD,
+    HEARTBEAT_TOPIC, STATUS_TOPIC, TARGET_TOPIC, target_errors, validate_goal, validate_policy_goal, validate_pose,
 )
 from .record_robot_feedback import JOINT_NAMES
 
@@ -16,7 +17,7 @@ from .record_robot_feedback import JOINT_NAMES
 class DiagnosticArmMixin:
     """Reuse the course driver while guarding its diagnostic-only input."""
 
-    def __init__(self, bus, config, *, profile):
+    def __init__(self, bus, config, *, profile, action_session=False, policy_control=False):
         from rclpy.clock import Clock, ClockType
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Header, String
@@ -28,6 +29,13 @@ class DiagnosticArmMixin:
         steady_clock = Clock(clock_type=ClockType.STEADY_TIME)
         self._control_timer = self.create_timer(1. / config.control_hz, self._control_step, clock=steady_clock)
         self._diag_profile = profile
+        self._diag_action_session = action_session
+        self._policy_control = policy_control
+        if policy_control:
+            self._encoder_tick = 2. * np.pi / config.ticks_per_rev
+            speed = np.array([config.max_vel_rad_s[name] for name in JOINT_NAMES])
+            self._tracking_lag = speed * (1. / config.publish_hz + 1. / config.control_hz) + self._encoder_tick
+            bus.check_target = self._check_driver_target
         self._diag_armed_at = None
         self._diag_session = None
         self._diag_tickets = {}
@@ -87,7 +95,7 @@ class DiagnosticArmMixin:
             response.message = "Diagnostic arming requires confirmed torque OFF and fresh joint feedback"
             return response
         try:
-            validate_goal(self._measured, self._measured, self._measured, self._diag_profile)
+            validate_pose(self._measured, self._diag_profile)
         except ValueError as exc:
             response.success = False
             response.message = str(exc)
@@ -101,6 +109,11 @@ class DiagnosticArmMixin:
         self._diag_tickets.clear()
         self._diag_heartbeat = self._diag_command_at = None
         self._diag_accepted_ticket = None
+        self._tracking_stamp = None
+        self._last_tracking_error = np.zeros(len(JOINT_NAMES))
+        self._growth_from = self._last_tracking_error.copy()
+        self._growing_since = np.full(len(JOINT_NAMES), np.inf)
+        self._lagging_since = self._growing_since.copy()
         self._diag_state, self._diag_reason = "armed", ""
         return response
 
@@ -109,10 +122,12 @@ class DiagnosticArmMixin:
 
     def _consume_ticket(self, ticket, now):
         issued_at = self._diag_tickets.pop(ticket, None)
+        if issued_at is not None and self._policy_control:
+            issued_at = issued_at[0]
         return issued_at is not None and now - issued_at < TICKET_TIMEOUT_S
 
     def _on_diagnostic_heartbeat(self, message):
-        if self._diag_state != "active":
+        if self._policy_control or self._diag_state != "active":
             return
         now = time.monotonic()
         fault = self._fault(now)
@@ -124,18 +139,58 @@ class DiagnosticArmMixin:
     def _fault(self, now):
         if not self._read_fresh(now):
             return "joint_feedback_timeout"
+        try:
+            validate_pose(self._measured, self._diag_profile)
+        except ValueError as exc:
+            return str(exc)
         if self._bus.write_failed:
             return "serial_write_failed"
         if self._diag_heartbeat is not None and not self._heartbeat_fresh(now):
             return "heartbeat_timeout"
+        if self._policy_control and self._diag_command_at is not None:
+            if now - self._diag_command_at >= POLICY_TRIAL_S:
+                return "policy_trial_timeout"
+            return self._tracking_fault()
         if self._diag_command_at is not None and now - self._diag_command_at >= COMMAND_TIMEOUT_S:
             return "command_timeout"
         if now - self._diag_armed_at >= ARM_TIMEOUT_S:
             return "arming_timeout"
         return None
 
+    def _tracking_fault(self):
+        stamp = self._bus.last_read_s
+        if stamp == self._tracking_stamp:
+            return None
+        self._tracking_stamp = stamp
+        applied = np.asarray(self._bus._sent_positions(self._commanded))
+        signed_error = applied - self._measured
+        error = np.abs(signed_error)
+        excessive = error > self._tracking_lag
+        self._lagging_since = np.where(excessive, np.minimum(stamp, self._lagging_since), np.inf)
+        reset = ~excessive | (error < self._last_tracking_error - self._encoder_tick)
+        start = reset | ~np.isfinite(self._growing_since)
+        self._growth_from = np.where(start, error, self._growth_from)
+        self._growing_since = np.where(excessive, np.where(start, stamp, self._growing_since), np.inf)
+        self._last_tracking_error = error
+        if np.any((stamp - self._growing_since >= FEEDBACK_TIMEOUT_S)
+                  & (error - self._growth_from > self._encoder_tick)):
+            return "policy_tracking_error_growing"
+        # The closing gripper can have a steady residual while holding a cube.
+        stalled = stamp - self._lagging_since >= COMMAND_TIMEOUT_S
+        if np.any(stalled[:-1]) or (stalled[-1] and signed_error[-1] > 0):
+            return "policy_tracking_error_persistent"
+        return None
+
+    def _check_driver_target(self, raw, sent):
+        validate_pose(raw, self._diag_profile)
+        validate_pose(sent, self._diag_profile)
+        if any(not self._config.limit_rad[name][0] <= min(a, b)
+               or max(a, b) > self._config.limit_rad[name][1]
+               for name, a, b in zip(JOINT_NAMES, raw, sent, strict=True)):
+            raise ValueError("driver_joint_limit")
+
     def _on_diagnostic_target(self, message):
-        if self._diag_state != "armed":
+        if not self._ready_for_target():
             return
         now = time.monotonic()
         fault = self._fault(now)
@@ -143,25 +198,46 @@ class DiagnosticArmMixin:
             self._stop_diagnostic(fault)
             return
         ticket = message.header.frame_id
+        issued = self._diag_tickets.get(ticket)
+        if self._policy_control and issued is None:
+            return  # Delayed or previous-session commands never feed the watchdog.
         if not self._consume_ticket(ticket, now):
+            if self._policy_control:
+                return
             self._stop_diagnostic("expired_or_unknown_target_ticket")
             return
         try:
             if tuple(message.name) != JOINT_NAMES:
                 raise ValueError("diagnostic_joint_order")
             goal = np.asarray(message.position, dtype=float)
-            validate_goal(goal, self._measured, self._commanded, self._diag_profile)
-            if any(not self._config.limit_rad[name][0] <= value <= self._config.limit_rad[name][1]
-                   for name, value in zip(JOINT_NAMES, goal, strict=True)):
-                raise ValueError("driver_joint_limit")
+            if self._policy_control:
+                _, prior = issued
+                validate_policy_goal(goal, self._measured, prior, self._diag_profile)
+                validate_pose((np.asarray(self._commanded) + goal) * .5, self._diag_profile)
+            else:
+                prior = self._bus._sent_positions(self._commanded)
+                validate_goal(goal, self._measured, prior, self._diag_profile)
+            sent_goal = self._bus._sent_positions(goal)
+            self._check_driver_target(goal, sent_goal)
         except (TypeError, ValueError) as exc:
             self._stop_diagnostic(str(exc))
             return
-        self._diag_command_at = self._diag_heartbeat = now
+        if not self._policy_control or self._diag_command_at is None:
+            self._diag_command_at = now
+        self._diag_heartbeat = now
         self._diag_accepted_ticket = ticket
-        self._diag_tickets.clear()
+        if self._policy_control:
+            self._diag_tickets = {key: record for key, record in self._diag_tickets.items() if record[0] > issued[0]}
+        else:
+            self._diag_tickets.clear()
         self._diag_state = "active"
         super()._on_target(message)
+
+    def _ready_for_target(self):
+        return self._diag_state == "armed" or (
+            self._diag_state == "active" and (
+                self._policy_control or (self._diag_action_session and self._diag_command_at is None))
+        )
 
     def _control_step(self):
         now = time.monotonic()
@@ -174,15 +250,25 @@ class DiagnosticArmMixin:
                 super()._control_step()
                 if self._bus.write_failed:
                     self._stop_diagnostic("serial_write_failed")
-        ticket = None
+                elif self._diag_action_session and self._diag_command_at is not None and not self._moving_to_target:
+                    goal = np.array([self._targets[name] for name in JOINT_NAMES])
+                    applied = self._bus._sent_positions(self._commanded)
+                    write_error, tracking_error = target_errors(goal, self._measured, applied)
+                    if np.max(write_error) <= ACK_TOL_RAD and np.max(tracking_error) <= TRACK_TOL_RAD:
+                        self._diag_command_at = None
+        ticket = applied = None
         if self._diag_state in ("armed", "active"):
             self._diag_tickets = {key: issued for key, issued in self._diag_tickets.items()
-                                  if now - issued < TICKET_TIMEOUT_S}
+                                  if now - (issued[0] if self._policy_control else issued) < TICKET_TIMEOUT_S}
             ticket = uuid4().hex
-            self._diag_tickets[ticket] = now
+            if self._policy_control:
+                applied = list(self._bus._sent_positions(self._commanded))
+            self._diag_tickets[ticket] = (now, applied) if self._policy_control else now
         self._diag_status.publish(self._diag_string(data=json.dumps(dict(
             state=self._diag_state, reason=self._diag_reason, stamp_ns=now_ns,
             session=self._diag_session, ticket=ticket, accepted_ticket=self._diag_accepted_ticket,
+            action_session=self._diag_action_session, ready_for_target=self._ready_for_target(),
+            policy_control=self._policy_control, applied_rad=applied,
             control_sha256=self._diag_profile.digest,
         ))))
 
