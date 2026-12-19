@@ -8,7 +8,7 @@ Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targ
 
 준비 자세와 SAC 실행 PC는 Week9의 `/joint_targets`에 `sensor_msgs/msg/JointState`로 관절 이름과 절대 각도(rad)를 보낸다. 토크는 `/robot/set_torque`(`std_srvs/srv/SetBool`)로 제어한다. Jetson의 `arm_io_feedback`은 Week9 보간과 속도 제한을 사용한다.
 
-공식 준비 자세를 보내는 `JointState`에만 `header.frame_id`를 `ready_pose`로 지정한다. Jetson은 토크를 켠 뒤 첫 정책 목표를 받기 전까지, 이 표시와 공식 준비 관절값이 모두 일치할 때 SAC TCP 작업공간 검사 없이 보간한다. 일반 목표를 받으면 토크를 끌 때까지 SAC 작업공간 검사를 적용한다. 관절 한계와 집게 끝 간섭 검사는 준비 중에도 적용한다.
+준비 경로의 고정 중간 자세 또는 공식 Ready 자세에는 `header.frame_id=ready_pose`를 지정한다. Jetson은 첫 일반 목표를 받기 전까지 이 표시와 두 고정 관절값 중 하나가 모두 일치할 때 Week9 보간으로 이동한다. 이때도 관절 한계와 집게 끝 간섭을 검사한다. `header.frame_id=policy_stream`인 완전한 관절 목표는 40 ms 정책 스트림으로 받아, 기존 관절 속도 상한과 SAC TCP 작업공간을 적용한다. 작업공간 검사는 토크 해제까지 유지한다.
 
 `/robot/applied_joint_targets`는 실제로 서보에 쓴 각도다. 빈 `position`은 토크 해제 또는 쓰기 실패를 의미한다. 정책의 이전 목표 관측에는 이 피드백을 사용한다. Jetson은 마지막 유효 목표나 서보 피드백이 0.5초 동안 끊기면 토크를 끈다. PC와 Jetson은 각자 로컬 경과 시간으로 데이터 최신성을 판단한다.
 

@@ -12,7 +12,7 @@ from xml.etree import ElementTree
 import numpy as np
 import yaml
 
-from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, FIXED_TRANSFORMS, tcp_pose, transform_xyz_rpy
+from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, FIXED_TRANSFORMS, policy_interpolation, tcp_pose, transform_xyz_rpy
 from .record_robot_feedback import JOINT_NAMES
 
 
@@ -21,7 +21,10 @@ WRIST_READBACK_SERVICE = "/robot/read_wrist_registers"
 TARGET_TOPIC = "/joint_targets"
 TORQUE_SERVICE = "/robot/set_torque"
 READY_RAD = np.array([0., -.767, 1.515, 0., 0., .2])
+READY_WAYPOINT_RAD = np.array([0., -1.067, 1.215, 0., 0., .2])
 READY_TARGET_FRAME = "ready_pose"
+POLICY_TARGET_FRAME = "policy_stream"
+POLICY_PERIOD_S = .04
 COMM_TIMEOUT_S = .5
 DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_v11g_sac/policy_control.yaml"
 ROBOT_MODEL = Path(__file__).resolve().parents[1] / "models/robot.xml"
@@ -164,8 +167,12 @@ def _jaw_geometry():
             vertices(moving_jaw, "moving_jaw_so101_v1"), *_model_pose(moving_jaw))
 
 
+class WorktableInterference(ValueError):
+    pass
+
+
 class WorktableClearance:
-    """Compare the Week9 jaw geometry against a measured safe Z plane."""
+    """Compare the Week9 jaw geometry against the configured safe Z plane."""
 
     def __init__(self, safe_z_mm=DEFAULT_WORKTABLE_Z_MM):
         if not np.isfinite(safe_z_mm):
@@ -186,7 +193,7 @@ class WorktableClearance:
     def check(self, joints, xyz, orientation):
         clearance = self.lowest_z(joints, xyz, orientation) - self.safe_z_m
         if not np.isfinite(clearance) or clearance <= 0.:
-            raise ValueError(f"fingertip_worktable_clearance: {clearance * 1000:.2f} mm to safe plane")
+            raise WorktableInterference(f"fingertip_worktable_clearance: {clearance * 1000:.2f} mm to safe plane")
 
 
 class ArmWatchdogMixin:
@@ -200,6 +207,8 @@ class ArmWatchdogMixin:
         self._worktable = worktable
         self._last_target_at = None
         self._enforce_workspace = False
+        self._policy_stream = False
+        self._policy_speeds = np.asarray([config.max_vel_rad_s[name] for name in config.joint_names])
         self._bus.check_target = self._check_target
         self._bus.verify_torque_off()
         self.destroy_timer(self._control_timer)
@@ -231,19 +240,39 @@ class ArmWatchdogMixin:
         if self._stale(self._last_target_at, now) or self._stale(self._bus.last_read_s, now):
             self._stop_motion("communication_lost")
             return
+        frame = message.header.frame_id
+        if frame == POLICY_TARGET_FRAME and tuple(message.name) != JOINT_NAMES:
+            return
         # Week9 sets this flag only when it accepts the JointState.
         was_moving = self._moving_to_target
         self._moving_to_target = False
         super()._on_target(message)
         if self._moving_to_target:
             self._last_target_at = now
-            # Only the predefined ready goal can precede workspace enforcement.
             self._enforce_workspace = self._enforce_workspace or not (
-                message.header.frame_id == READY_TARGET_FRAME and tuple(message.name) == JOINT_NAMES
-                and np.array_equal(message.position, READY_RAD)
+                frame == READY_TARGET_FRAME and tuple(message.name) == JOINT_NAMES
+                and any(np.array_equal(message.position, goal) for goal in (READY_RAD, READY_WAYPOINT_RAD))
             )
+            self._policy_stream = frame == POLICY_TARGET_FRAME
+            if self._policy_stream:
+                self._write_policy_target(now)
         else:
             self._moving_to_target = was_moving
+
+    def _write_policy_target(self, now):
+        # Apply one bounded setpoint per received policy Action. Cap elapsed time
+        # at one policy period so delayed packets cannot cause catch-up jumps.
+        dt = min(POLICY_PERIOD_S, max(0., now - self._last_write_time))
+        prior = np.asarray(self._commanded)
+        goal = np.asarray([self._targets[name] for name in JOINT_NAMES])
+        command = policy_interpolation(prior, goal, self._policy_speeds * dt)
+        try:
+            self._bus.write_positions(command.tolist(), self._write_speed, self._write_acceleration)
+        except Exception as exc:
+            self._stop_motion(f"joint_write_failed: {exc}")
+            return
+        self._commanded = command.tolist()
+        self._last_write_time = now
 
     def _stop_motion(self, reason):
         self._torque_enabled = self._moving_to_target = False
@@ -270,6 +299,7 @@ class ArmWatchdogMixin:
             return response
         # Week9 enables torque at the measured pose before receiving the first motion goal.
         self._enforce_workspace = False
+        self._policy_stream = False
         try:
             self._check_target(self._measured, self._measured)
         except ValueError as exc:
@@ -290,7 +320,7 @@ class ArmWatchdogMixin:
             self._stop_motion("joint_target_timeout")
         elif self._stale(self._bus.last_read_s, now):
             self._stop_motion("joint_feedback_timeout")
-        else:
+        elif not self._policy_stream:
             super()._control_step()
             if self._bus.write_failed:
                 self._stop_motion("joint_write_failed")
@@ -320,11 +350,11 @@ def main(args=None):
     from rclpy.executors import ExternalShutdownException
     from sensor_msgs.msg import JointState
     from std_srvs.srv import Trigger
-    from week09_mujoco_ros.arm_io import ArmIoNode
+    from week09_mujoco_ros.arm_io import ArmIoNode, WRITE_ACCELERATION, WRITE_SPEED
     from week09_mujoco_ros.hardware_interface import FeetechBus, load_joint_config
 
     class ArmIo(ArmWatchdogMixin, ArmIoNode):
-        pass
+        _write_speed, _write_acceleration = WRITE_SPEED, WRITE_ACCELERATION
 
     rclpy.init(args=ros_args)
     bus = node = None

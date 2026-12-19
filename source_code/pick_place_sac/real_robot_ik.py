@@ -64,6 +64,21 @@ def tcp_pose(joints):
     return xyz, rotation
 
 
+def policy_interpolation(prior, goal, max_step):
+    """Keep the trained rate clipping unless it reverses the commanded TCP motion."""
+    limited = rate_limited_targets(prior, goal, max_step)
+    if np.array_equal(limited[:5], goal[:5]):
+        return limited
+    start = tcp_pose(prior)[0]
+    direction = tcp_pose(goal)[0] - start
+    if (tcp_pose(limited)[0] - start) @ direction < 0.:
+        # The arm and wrist jointly set TCP position. The jaw can move independently.
+        limited[:5] = rate_limited_targets(prior[:5], goal[:5], max_step[:5], uniform=True)
+        if (tcp_pose(limited)[0] - start) @ direction < 0.:
+            limited[:5] = prior[:5]
+    return limited
+
+
 def solve_position(xyz, seed, low, high, settings, *, max_delta=None):
     joints = np.clip(seed, low, high)
     damping = settings["damping"] ** 2 * np.eye(3)
@@ -94,7 +109,8 @@ class TargetPreview:
 
 
 def preview_target(action, measured_xyz, previous_target, limits, config, period_s, *,
-                   uniform_rate_limit=False, measured_joints=None, driver_rate_limit=True):
+                   uniform_rate_limit=False, measured_joints=None, driver_rate_limit=True,
+                   hold_on_ik_rejection=False):
     """Apply the 6D mapping. An online Week9 controller applies its own speed limit."""
     action = validate_action(action, 6)
     measured_xyz = np.asarray(measured_xyz, dtype=float)
@@ -166,6 +182,9 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
     residual = command.ik_residual_m if np.isfinite(command.ik_residual_m) else None
     if not command.accepted:
         reason = "x_direction_not_preserved" if x_direction_rejected else command.reason
+        if hold_on_ik_rejection:
+            targets = limit_targets(command.targets_rad)
+            return TargetPreview(targets, requested, tcp_pose(targets)[0], residual, 0., reason)
         return TargetPreview(None, requested, None, residual, 0., reason)
     targets = limit_targets(command.targets_rad)
     solved = tcp_kinematics(targets)[0]

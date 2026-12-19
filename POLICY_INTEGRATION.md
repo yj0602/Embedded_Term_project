@@ -68,13 +68,13 @@ action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 
 40 ms 실행은 `ros_policy_candidate stream --bundle <경로>`를 사용한다. `--prepare`를 지정하면 준비 자세에 도달한 뒤 같은 루프에서 SAC를 시작한다. `--actions <JSON>`은 직접 Action 입력으로 같은 매핑과 IK를 사용한다. `--execute`를 지정하면 Week9 토크 서비스를 호출하고, `/joint_targets`로 목표를 보내며, 종료 시 토크를 끈다. [실행 명령](REAL_ROBOT_CHECKLIST.md#8-40-ms-연속-정책-제어)
 
-준비 자세 경로는 관절 한계와 작업판 접촉을 검사한다. `--prepare`는 실측 관절값과 적용 목표로 준비 자세 도달을 확인한 뒤 SAC 작업공간을 적용하는 정책 제어로 전환한다. [ROS 2 관절 목표 형식](INTERFACE.md)
+준비 경로는 관절 한계, MuJoCo 작업판에 대한 팔 링크 접촉, 기본 0 mm 평면에 대한 집게 형상을 검사한다. 직접 경로에 작업판 간섭이 있으면 고정 중간 자세를 거치는 두 구간을 검사한다. `--prepare`는 실측 관절값과 적용 목표로 준비 자세 도달을 확인한 뒤 SAC로 전환한다. [ROS 2 관절 목표 형식](INTERFACE.md)
 
-이전 목표 관측은 `/robot/applied_joint_targets`에서 가져온다. PC는 Action 스케일과 IK를 적용하고, Jetson의 Week9 드라이버가 모터 속도와 보간을 담당한다. 실물 스트림은 직전 목표에 대한 실측 도달을 기다리지 않고 40 ms마다 새 목표를 계산한다.
+이전 목표 관측, 손목 증분과 IK 초기값은 `/robot/applied_joint_targets`를 사용한다. XYZ 증분은 실측 TCP에 더한다. 실물 스트림은 40 ms마다 새 목표를 계산한다. Jetson은 수신 목표에 Week9 관절 속도 상한을 적용한다. 개별 관절을 제한한 결과가 IK 목표와 반대 방향으로 TCP를 움직이면 팔과 손목의 이동 비율을 맞춘다.
 
 `pick_place_sac.ros_policy_candidate`는 40 ms Sensor36 정책 묶음을 사용한다. `/real/joint_states`와 `/robot/applied_joint_targets`는 `sensor_msgs/msg/JointState`, `/pickplace/cube`는 `std_msgs/msg/String`이다. 관절 위치와 같은 샘플에서 `base_link` TCP를 계산한다. `--publish-candidates`로 선택하는 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 후보 토픽이다. 기본 출력은 표준 출력의 JSONL이다.
 
-MuJoCo와 미리보기는 원본 YAML의 `timing.rate_reference_period_s`로 주기별 증분을 계산한다. 25 ms 프로필의 증분에는 40 ms에서 `1.6`을 곱한다. 기준 주기 키가 없는 이전 프로필은 기존 주기당 값을 사용한다. 양쪽 모두 작업공간·관절 한계 내에서 IK와 백트래킹을 계산한다. 실물 스트림에서는 IK 결과를 Week9에 전달하고, 드라이버가 실제 보간 속도와 전송 TCP 범위를 제한한다. IK 거부 시 시뮬레이션은 기존 그리퍼 반응을 유지하고 ROS 후보 출력은 그 주기를 차단한다. YAML 해시 검증은 LF/CRLF 변환을 허용하며 정책 ZIP 해시는 바이트 단위로 비교한다.
+MuJoCo와 미리보기는 원본 YAML의 `timing.rate_reference_period_s`로 주기별 증분을 계산한다. 25 ms 프로필의 증분에는 40 ms에서 `1.6`을 곱한다. 기준 주기 키가 없는 이전 프로필은 기존 주기당 값을 사용한다. 양쪽 모두 작업공간·관절 한계 내에서 IK와 백트래킹을 계산한다. IK가 해를 찾지 못하면 시뮬레이션과 실물 스트림은 팔·손목 적용 목표를 유지하고 정책의 그리퍼 목표를 처리한다. 관찰용 ROS 후보 모드는 해당 주기를 차단한다. YAML 해시 검증은 LF/CRLF 변환을 허용하며 정책 ZIP 해시는 바이트 단위로 비교한다.
 
 다음 명령은 `source_code`에서 실행한다. 실물 후보 모드는 실습 ROS 2 환경을 source한 터미널과 `rclpy`를 불러올 수 있는 정책 Python 환경이 필요하다. 정지한 준비 자세에서 프로세스를 시작하면 정책 센서 기억을 한 번 초기화한다. `<...>`는 실제 파일이나 경로로 바꾼다.
 

@@ -13,8 +13,8 @@ from unittest.mock import Mock, patch
 import mujoco
 import numpy as np
 
-from pick_place_sac.action_mapping import action_steps
-from pick_place_sac.real_robot_ik import ARM_TARGET_LEAD_RAD, DRIVER_SPEED_LIMITS_RAD_S, preview_target, tcp_kinematics
+from pick_place_sac.action_mapping import action_steps, rate_limited_targets
+from pick_place_sac.real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, policy_interpolation, preview_target, tcp_kinematics
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.ros_policy_candidate import CANDIDATE_TOPIC, CUBE_TOPIC, CandidateLoop, PERIOD_NS, live, replay
 from pick_place_sac.sensor36 import make_env
@@ -42,6 +42,20 @@ def cube(stamp):
 
 
 class ActionParityTest(unittest.TestCase):
+    def test_policy_interpolation_preserves_ik_tcp_direction_within_joint_caps(self):
+        # A Seed-independent example from an applied-goal pair in the operator's log.
+        prior = np.array([-.021476, -.834486, 1.549321, .036816, .050621, .113515])
+        goal = np.array([-.021302, -.870579, 1.551870, .059740, .080092, .096436])
+        step = DRIVER_SPEED_LIMITS_RAD_S * .04
+        independent = rate_limited_targets(prior, goal, step)
+        coordinated = policy_interpolation(prior, goal, step)
+        origin = tcp_kinematics(prior)[0]
+        direction = tcp_kinematics(goal)[0] - origin
+        self.assertLess((tcp_kinematics(independent)[0] - origin) @ direction, 0.)
+        self.assertGreater((tcp_kinematics(coordinated)[0] - origin) @ direction, 0.)
+        self.assertTrue(np.all(np.abs(coordinated - prior) <= step + 1e-10))
+        self.assertEqual(coordinated[-1], independent[-1])
+
     def test_stream_x_with_a_lagging_wrist_keeps_the_requested_tcp_direction(self):
         loop = CandidateLoop(BUNDLE)
         q = np.array([.114614115, -.856017867, 1.385250915, .322589516, -.012695751, .2])
@@ -334,12 +348,16 @@ class CandidateLoopTest(unittest.TestCase):
                     self.assertGreater(rows[-1]["steps"], 0)
                 if not use_bundle:
                     np.testing.assert_allclose(rows[0]["applied_rad"][3:5], [.023, .030])
-                    np.testing.assert_allclose(rows[0]["goal_rad"][3:5], [.008, .0128])
-                    np.testing.assert_allclose(rows[1]["goal_rad"][:3], Q[:3])
-                    self.assertAlmostEqual(rows[1]["goal_rad"][3], .016)
+                    np.testing.assert_allclose(rows[0]["goal_rad"][3:5], [.031, .0428])
+                    np.testing.assert_allclose(rows[1]["goal_tcp_xyz_m"], rows[1]["tcp_xyz_m"], atol=1e-5)
+                    self.assertAlmostEqual(rows[1]["goal_rad"][3], .039)
                     self.assertEqual(rows[2]["action"][:3], [.1, 0., 0.])
-                    self.assertTrue(np.all(np.abs(rows[2]["goal_rad"][:3] - Q[:3])
-                                           <= ARM_TARGET_LEAD_RAD + 1e-10))
+                    self.assertGreater(rows[2]["goal_tcp_xyz_m"][0], rows[2]["tcp_xyz_m"][0])
+                elif not outside:
+                    row = next(row for row in rows if row.get("phase") == "policy")
+                    np.testing.assert_allclose(row["policy_cube_xy_m"], [.30, 0.], atol=1e-7)
+                    self.assertAlmostEqual(row["policy_cube_yaw_rad"], .12)
+                    np.testing.assert_allclose(row["policy_cube_yaw_sin_cos"], [np.sin(.48), np.cos(.48)])
                 node.create_publisher.assert_not_called()
                 node.create_client.assert_not_called()
 

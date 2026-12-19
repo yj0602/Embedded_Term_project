@@ -108,6 +108,15 @@ class PolicyAdapter:
         if self.kind == "sensor36":
             self._policy.advance_time(elapsed_s)
 
+    def sensor36_cube_input(self):
+        """Read the cube state latched by the Sensor36 features during prediction."""
+        features = self._policy.features
+        return dict(
+            policy_cube_xy_m=features.cube.tolist() if features.seen else None,
+            policy_cube_yaw_rad=float(np.arctan2(*features.yaw) / 4) if features.seen else None,
+            policy_cube_yaw_sin_cos=features.yaw.tolist() if features.seen else None,
+        )
+
     def describe(self):
         return dict(path=str(self.path), sha256=self.sha256, kind=self.kind, contract=self.contract,
                     history_frames=self.history_frames, reset_required=self.kind != "sb3_sac")

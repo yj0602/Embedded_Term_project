@@ -23,8 +23,8 @@ from .record_robot_feedback import (
     APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, MAX_TARGET_AGE_NS, joint_message_record, ordered_values,
 )
 from .robot_action_diagnostic import (
-    PERIOD_S, READY_RAD, READY_TOL_RAD, STARTUP_TIMEOUT_S, RosJointControl, joint_velocity, ready_feedback,
-    ready_path, ready_path_checker, run_targets,
+    PERIOD_S, READY_RAD, READY_TOL_RAD, STARTUP_TIMEOUT_S, ReadyMove, RosJointControl, joint_velocity,
+    ready_feedback, ready_path_checker, run_targets,
 )
 
 
@@ -277,14 +277,14 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
     if limits is None:
         limits = np.asarray([control["joint_limits_rad"][name] for name in JOINT_NAMES]).T
     check = ready_path_checker(control) if prepare else None
-    prepare_deadline = ready_at = policy_started_at = None
+    move = prepare_deadline = ready_at = policy_started_at = None
 
     def next_goal(joint, applied):
-        nonlocal prepare_deadline, ready_at, policy_started_at
+        nonlocal move, prepare_deadline, ready_at, policy_started_at
         if prepare and policy_started_at is None:
             if prepare_deadline is None:
-                path = ready_path(joint.value, check)
-                emit(dict(phase="prepare_preview", hardware_output=False, **path))
+                move = ReadyMove(joint.value, check)
+                emit(dict(phase="prepare_preview", hardware_output=False, **move.path))
                 prepare_deadline = clock() + STARTUP_TIMEOUT_S
             now = clock()
             if now >= prepare_deadline:
@@ -300,7 +300,8 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
                 ready_at = now
             if execute and (ready_at is None or applied is joint or min(joint.arrival, applied.arrival) <= ready_at
                             or np.max(np.abs(READY_RAD - applied.value)) > READY_TOL_RAD):
-                return READY_RAD, dict(phase="prepare", **feedback)
+                goal = move.update(joint, applied)
+                return goal, dict(phase="prepare", goal_rad=goal.tolist(), **feedback)
         if prepare and policy_started_at is not None and clock() - policy_started_at >= duration:
             raise StopIteration
 
@@ -314,7 +315,7 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
             return None
         xyz, _ = tcp_pose(measured)
         preview = preview_target(action, xyz, prior, limits, control, PERIOD_S,
-                                 measured_joints=measured, driver_rate_limit=False)
+                                 driver_rate_limit=False, hold_on_ik_rejection=True)
         goal = preview.targets_rad
         if goal is None:
             raise ValueError(preview.reason)
@@ -323,7 +324,7 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
         return goal, dict(phase="policy", action=np.asarray(action).tolist(), goal_rad=goal.tolist(),
                           measured_rad=measured.tolist(), applied_rad=prior.tolist(), tcp_xyz_m=xyz.tolist(),
                           requested_tcp_xyz_m=preview.requested_tcp_xyz_m.tolist(),
-                          goal_tcp_xyz_m=preview.solved_tcp_xyz_m.tolist())
+                          goal_tcp_xyz_m=preview.solved_tcp_xyz_m.tolist(), ik_reason=preview.reason)
 
     result = run_targets(io, next_goal, execute=execute, duration=None if prepare else duration,
                          emit=emit, clock=clock)
@@ -395,8 +396,14 @@ def stream(args):
 
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
             node.create_subscription(String, CUBE_TOPIC, receive_cube, qos)
+
+        def emit(row):
+            if loop is not None and row.get("phase") == "policy":
+                row.update(loop.runner.policy.sensor36_cube_input())
+            print_record(row)
+
         result = run_stream(io, control, next_action, execute=args.execute, duration=args.duration, limits=limits,
-                            prepare=args.prepare)
+                            prepare=args.prepare, emit=emit)
         return 0 if result["reason"] == "completed" and (
             not args.execute or (result["torque_off_confirmed"] and result.get("policy_started", True))) else 2
     finally:

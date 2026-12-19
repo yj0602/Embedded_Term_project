@@ -10,13 +10,14 @@ import numpy as np
 import yaml
 
 from .arm_io_feedback import (
-    COMM_TIMEOUT_S, DEFAULT_CONTROL, READY_RAD, READY_TARGET_FRAME, TARGET_TOPIC, TORQUE_SERVICE,
+    COMM_TIMEOUT_S, DEFAULT_CONTROL, POLICY_PERIOD_S, POLICY_TARGET_FRAME, READY_RAD, READY_TARGET_FRAME,
+    READY_WAYPOINT_RAD, TARGET_TOPIC, TORQUE_SERVICE, WorktableClearance, WorktableInterference,
 )
 from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, tcp_pose
 from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, joint_message_record
 
 
-PERIOD_S = .04
+PERIOD_S = POLICY_PERIOD_S
 STARTUP_TIMEOUT_S = 8.
 SERVICE_TIMEOUT_S = 2.
 READY_TOL_RAD = .02
@@ -93,10 +94,12 @@ class RosJointControl:
         return ([e.node_name for e in targets] == [e.node_name for e in applied] == ["arm_io"]
                 and self.torque_client.service_is_ready())
 
-    def send_target(self, angles, *, preparing=False):
+    def send_target(self, angles, *, preparing=False, policy=False):
         message = self.joint_type()
         if preparing:
             message.header.frame_id = READY_TARGET_FRAME
+        elif policy:
+            message.header.frame_id = POLICY_TARGET_FRAME
         message.name = list(JOINT_NAMES)
         message.position = angles
         self.target_pub.publish(message)
@@ -152,7 +155,8 @@ def run_targets(io, next_goal, *, execute=False, duration=None, emit=print_recor
                 if not torque_requested:
                     torque_requested = True  # Still request OFF if ON was sent but its reply is lost.
                     io.set_torque(True)
-                io.send_target(np.asarray(goal, dtype=float).tolist(), preparing=row.get("phase") == "prepare")
+                io.send_target(np.asarray(goal, dtype=float).tolist(), preparing=row["phase"] == "prepare",
+                               policy=row["phase"] == "policy")
                 sent += 1
             if started_at is None:
                 started_at = clock()
@@ -177,7 +181,7 @@ def run_targets(io, next_goal, *, execute=False, duration=None, emit=print_recor
 
 
 def ready_path_checker(control):
-    """Check joint limits and moving-link contact with the modeled worktable."""
+    """Check non-jaw links against the modeled board and jaws against the Jetson default."""
     import mujoco
     from .env import PickPlaceEnv
 
@@ -188,6 +192,8 @@ def ready_path_checker(control):
     indices = [int(joint.qposadr[0]) for joint in joints]
     moving_root = int(joints[0].bodyid[0])
     floor = model.geom("floor").id
+    jaw_bodies = {model.body(name).id for name in ("gripper", "moving_jaw_so101_v1")}
+    jaw_clearance = WorktableClearance()
 
     low, high = np.asarray([control["joint_limits_rad"][name] for name in JOINT_NAMES]).T
 
@@ -201,26 +207,57 @@ def ready_path_checker(control):
             if floor not in (a, b) or contact.dist > 0:
                 continue
             body = model.geom_bodyid[b if a == floor else a]
+            if body in jaw_bodies:
+                continue
             while body and body != moving_root:
                 body = model.body_parentid[body]
             if body == moving_root:
-                raise ValueError("ready_pose_modeled_worktable_contact")
-        return tcp_pose(pose)[0]
+                raise WorktableInterference("ready_pose_modeled_worktable_contact")
+        xyz, rotation = tcp_pose(pose)
+        jaw_clearance.check(pose, xyz, rotation)
+        return xyz
 
     return check
 
 
-def ready_path(start, check):
-    start = np.asarray(start, dtype=float)
-    start_tcp = check(start)
-    delta = READY_RAD - start
+def _ready_segment(start, goal, check, start_tcp):
+    delta = goal - start
     speeds = DRIVER_SPEED_LIMITS_RAD_S
     duration = np.max(np.abs(delta) / speeds)
     # Week9's nominal independent per-joint interpolation, sampled for the preview.
-    points = [check(start + np.clip(delta, -speeds * t, speeds * t))
-              for t in np.linspace(0., duration, max(2, int(np.ceil(duration * 60)) + 1))]
-    return dict(goal_rad=READY_RAD.tolist(), start_tcp_xyz_m=start_tcp.tolist(),
-                goal_tcp_xyz_m=points[-1].tolist(), min_tcp_z_m=float(min(xyz[2] for xyz in points)))
+    times = np.linspace(0., duration, max(2, int(np.ceil(duration * 60)) + 1))
+    return [start_tcp, *(check(start + np.clip(delta, -speeds * t, speeds * t)) for t in times[1:])]
+
+
+class ReadyMove:
+    """Preflight the selected route and advance after feedback reaches the waypoint."""
+
+    def __init__(self, start, check):
+        start = np.asarray(start, dtype=float)
+        start_tcp = check(start)
+        self.check = check
+        self.goal = READY_RAD
+        try:
+            points = _ready_segment(start, READY_RAD, check, start_tcp)
+        except WorktableInterference:
+            points = _ready_segment(start, READY_WAYPOINT_RAD, check, start_tcp)
+            points += _ready_segment(READY_WAYPOINT_RAD, READY_RAD, check, points[-1])[1:]
+            self.goal = READY_WAYPOINT_RAD
+        self.path = dict(goal_rad=READY_RAD.tolist(), start_tcp_xyz_m=points[0].tolist(),
+                         goal_tcp_xyz_m=points[-1].tolist(), min_tcp_z_m=float(min(xyz[2] for xyz in points)),
+                         waypoint_rad=None if self.goal is READY_RAD else self.goal.tolist())
+
+    def update(self, joint, applied):
+        if (self.goal is READY_WAYPOINT_RAD and applied is not joint
+                and max(np.max(np.abs(self.goal - sample.value)) for sample in (joint, applied)) <= READY_TOL_RAD):
+            measured = np.asarray(joint.value)
+            _ready_segment(measured, READY_RAD, self.check, self.check(measured))
+            self.goal = READY_RAD
+        return self.goal
+
+
+def ready_path(start, check):
+    return ReadyMove(start, check).path
 
 
 def ready_feedback(joints):
@@ -228,22 +265,22 @@ def ready_feedback(joints):
 
 
 def run_ready(io, check, *, execute=False, clock=time.monotonic):
-    path = None
+    move = None
     final = {}
 
-    def next_goal(joint, _applied):
-        nonlocal path
-        if path is None:
-            path = ready_path(joint.value, check)
+    def next_goal(joint, applied):
+        nonlocal move
+        if move is None:
+            move = ReadyMove(joint.value, check)
         final.update(ready_feedback(joint.value))
         if not execute or final["max_ready_error_rad"] <= READY_TOL_RAD:
             raise StopIteration
-        return READY_RAD, dict(phase="prepare")
+        return move.update(joint, applied), dict(phase="prepare")
 
     result = run_targets(io, next_goal, execute=execute, emit=lambda _: None, clock=clock)
     if result["reason"] == "completed":
         result["status"] = "settled" if execute else "dry_run"
-    return dict(result, hardware_output=bool(result["commands_sent"]), **(path or {}), **final)
+    return dict(result, hardware_output=bool(result["commands_sent"]), **(move.path if move else {}), **final)
 
 
 def main():
