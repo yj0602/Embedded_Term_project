@@ -21,7 +21,7 @@
 # 0.04:6:0:1.3:1 (fitted to C's P 32 log). Selection: central 3/3 under 0:0:0 first, then dev successes under both.
 set -u
 D=outputs/servolag_20261219; R=outputs/ref_teacher_20261209; PY=../.venv/Scripts/python.exe
-EV="$D/eval_real.py --control $D/policy_control_cmd.yaml --conds 0:0:0 0.04:6:0:1.3:1"
+EV="$D/eval_real.py --conds 0:0:0 0.04:6:0:1.3:1 --control $D/policy_control_cmd.yaml"  # --control last: --conds takes several values
 export PYTHONUNBUFFERED=1 PYTHONWARNINGS=ignore REF_TEACHER=teacher_v11gP
 W=6
 best() {  # best agent in an eval_real.py report
