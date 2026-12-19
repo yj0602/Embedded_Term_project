@@ -11,12 +11,15 @@ import numpy as np
 import yaml
 
 from pick_place_sac.arm_io_feedback import (
-    ArmWatchdogMixin, AppliedTargetBus, COMM_TIMEOUT_S, DEFAULT_CONTROL, WorktableClearance,
+    ArmWatchdogMixin, AppliedTargetBus, COMM_TIMEOUT_S, DEFAULT_CONTROL, READY_TARGET_FRAME, WorktableClearance,
 )
 from pick_place_sac.real_robot_ik import tcp_pose
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.robot_action_diagnostic import Feedback, READY_RAD, READY_TOL_RAD, ready_path_checker, run_ready
 from pick_place_sac.ros_policy_candidate import run_stream
+
+
+OUTSIDE_START = [.69158, -1.19646, 1.481, .60621, 0., .2]  # TCP X ≈ 162.67 mm
 
 
 class SimClock:
@@ -76,7 +79,7 @@ class ServoBus(AppliedTargetBus):
 
 
 class LocalWeek9:
-    def __init__(self, testcase):
+    def __init__(self, testcase, start=None):
         root = Path(__file__).resolve().parents[2] / "reference_labs/week09/source_code"
         if not root.is_dir():
             testcase.skipTest("Week9 reference checkout unavailable")
@@ -84,7 +87,7 @@ class LocalWeek9:
         config = hardware["load_joint_config"](str(root / "joints.yaml"))
         codec = hardware["FeetechBus"].__new__(hardware["FeetechBus"])
         codec.config = config
-        self.bus = ServoBus(codec, READY_RAD + [.02, .05, -.05, .02, 0., 0.])
+        self.bus = ServoBus(codec, READY_RAD + [.02, .05, -.05, .02, 0., 0.] if start is None else start)
         self.clock = SimClock()
         self.control = yaml.safe_load(DEFAULT_CONTROL.read_text(encoding="utf-8"))
         messages = SimpleNamespace(JointState=Mock)
@@ -125,9 +128,10 @@ class LocalWeek9:
             raise RuntimeError(result.message)
         return result.message
 
-    def send_target(self, position):
+    def send_target(self, position, *, preparing=False):
         self.commands.append(np.asarray(position))
-        self.driver._on_target(SimpleNamespace(name=JOINT_NAMES, position=position))
+        header = SimpleNamespace(frame_id=READY_TARGET_FRAME if preparing else "")
+        self.driver._on_target(SimpleNamespace(header=header, name=JOINT_NAMES, position=position))
 
     def spin(self, timeout=.02):
         end = self.clock.seconds + timeout
@@ -181,7 +185,8 @@ class Week9ControlTests(unittest.TestCase):
         self.assertEqual(len({tuple(row["measured_rad"]) for row in rows[:-1]}), 1)
 
     def test_prepare_holds_torque_until_policy_ends(self):
-        io = LocalWeek9(self)
+        io = LocalWeek9(self, OUTSIDE_START)
+        io.driver._worktable = WorktableClearance()
         rows, inference_times = [], []
 
         def action(joint, applied):
@@ -199,11 +204,25 @@ class Week9ControlTests(unittest.TestCase):
         self.assertTrue(result["policy_started"])
         self.assertTrue(result["torque_off_confirmed"])
         self.assertEqual(io.torque_requests, [True, False])
+        self.assertLess(rows[0]["start_tcp_xyz_m"][0], io.driver._workspace[0, 0])
+        self.assertGreater(rows[0]["goal_tcp_xyz_m"][0], io.driver._workspace[0, 0])
         phases = [row["phase"] for row in rows if "phase" in row]
         first = phases.index("policy")
         self.assertGreater(first, 2)
         np.testing.assert_allclose(io.commands[:first - 1], np.broadcast_to(READY_RAD, (first - 1, 6)))
         self.assertGreaterEqual(phases.count("policy"), 6)
+
+    def test_workspace_exception_only_for_predefined_ready_goal_before_policy(self):
+        for first_goal, preparing in ((READY_RAD, False), (OUTSIDE_START, True)):
+            with self.subTest(goal=first_goal, preparing=preparing):
+                io = LocalWeek9(self, OUTSIDE_START)
+                io.set_torque(True)
+                io.send_target(first_goal, preparing=preparing)
+                io.send_target(READY_RAD, preparing=True)
+                io.spin(.04)
+                self.assertFalse(io.bus.enabled)
+                self.assertIsNone(io.bus.applied)
+                self.assertEqual(len(io.bus.writes), 0)
 
     def test_prepare_stops_if_camera_never_recovers_or_operator_interrupts(self):
         for reason in ("prepare_input_timeout", "interrupted", "joint_feedback_unavailable"):
@@ -248,7 +267,7 @@ class Week9ControlTests(unittest.TestCase):
         check.safe_z_m = (start_tip_z + ready_tip_z) / 2
         io.set_torque(True)
         for _ in range(18):
-            io.send_target(READY_RAD)
+            io.send_target(READY_RAD, preparing=True)
             io.spin(.04)
         self.assertFalse(io.bus.enabled)
         self.assertIsNone(io.bus.applied)
@@ -308,10 +327,10 @@ class Week9ControlTests(unittest.TestCase):
         self.assertFalse(io.bus.enabled)
         self.assertIsNone(io.bus.applied)
 
-    def test_preflight_rejects_workspace_and_worktable(self):
+    def test_preflight_checks_joints_and_worktable(self):
         check = ready_path_checker(yaml.safe_load(DEFAULT_CONTROL.read_text(encoding="utf-8")))
-        with self.assertRaisesRegex(ValueError, "tcp_outside_workspace"):
-            check(np.array([0., 0., 0., 0., 0., .2]))
+        with self.assertRaisesRegex(ValueError, "joint_outside_limits"):
+            check(np.array([99., *READY_RAD[1:]]))
         with self.assertRaisesRegex(ValueError, "ready_pose_modeled_worktable_contact"):
             check(np.array([-.16244, 1.37782, -.2562, -1.48756, 1.10822, 1.63139]))
 

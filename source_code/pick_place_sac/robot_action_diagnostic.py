@@ -9,7 +9,9 @@ import time
 import numpy as np
 import yaml
 
-from .arm_io_feedback import COMM_TIMEOUT_S, DEFAULT_CONTROL, TARGET_TOPIC, TORQUE_SERVICE
+from .arm_io_feedback import (
+    COMM_TIMEOUT_S, DEFAULT_CONTROL, READY_RAD, READY_TARGET_FRAME, TARGET_TOPIC, TORQUE_SERVICE,
+)
 from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, tcp_pose
 from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, joint_message_record
 
@@ -17,7 +19,6 @@ from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPI
 PERIOD_S = .04
 STARTUP_TIMEOUT_S = 8.
 SERVICE_TIMEOUT_S = 2.
-READY_RAD = np.array([0., -.767, 1.515, 0., 0., .2])
 READY_TOL_RAD = .02
 
 
@@ -92,8 +93,10 @@ class RosJointControl:
         return ([e.node_name for e in targets] == [e.node_name for e in applied] == ["arm_io"]
                 and self.torque_client.service_is_ready())
 
-    def send_target(self, angles):
+    def send_target(self, angles, *, preparing=False):
         message = self.joint_type()
+        if preparing:
+            message.header.frame_id = READY_TARGET_FRAME
         message.name = list(JOINT_NAMES)
         message.position = angles
         self.target_pub.publish(message)
@@ -149,7 +152,7 @@ def run_targets(io, next_goal, *, execute=False, duration=None, emit=print_recor
                 if not torque_requested:
                     torque_requested = True  # Still request OFF if ON was sent but its reply is lost.
                     io.set_torque(True)
-                io.send_target(np.asarray(goal, dtype=float).tolist())
+                io.send_target(np.asarray(goal, dtype=float).tolist(), preparing=row.get("phase") == "prepare")
                 sent += 1
             if started_at is None:
                 started_at = clock()
@@ -174,7 +177,7 @@ def run_targets(io, next_goal, *, execute=False, duration=None, emit=print_recor
 
 
 def ready_path_checker(control):
-    """Check TCP bounds and moving-link contact with the modeled worktable."""
+    """Check joint limits and moving-link contact with the modeled worktable."""
     import mujoco
     from .env import PickPlaceEnv
 
@@ -187,14 +190,10 @@ def ready_path_checker(control):
     floor = model.geom("floor").id
 
     low, high = np.asarray([control["joint_limits_rad"][name] for name in JOINT_NAMES]).T
-    lower, upper = np.asarray(control["tcp_workspace_m"]).T
 
     def check(pose):
         if not np.isfinite(pose).all() or np.any((pose < low) | (pose > high)):
             raise ValueError("joint_outside_limits")
-        tcp, _ = tcp_pose(pose)
-        if np.any((tcp < lower) | (tcp > upper)):
-            raise ValueError(f"tcp_outside_workspace: {tcp.tolist()}")
         data.qpos[indices] = pose
         mujoco.mj_fwdPosition(model, data)
         for contact in data.contact:
@@ -206,7 +205,7 @@ def ready_path_checker(control):
                 body = model.body_parentid[body]
             if body == moving_root:
                 raise ValueError("ready_pose_modeled_worktable_contact")
-        return tcp
+        return tcp_pose(pose)[0]
 
     return check
 
@@ -239,7 +238,7 @@ def run_ready(io, check, *, execute=False, clock=time.monotonic):
         final.update(ready_feedback(joint.value))
         if not execute or final["max_ready_error_rad"] <= READY_TOL_RAD:
             raise StopIteration
-        return READY_RAD, {}
+        return READY_RAD, dict(phase="prepare")
 
     result = run_targets(io, next_goal, execute=execute, emit=lambda _: None, clock=clock)
     if result["reason"] == "completed":

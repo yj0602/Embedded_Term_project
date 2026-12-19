@@ -8,6 +8,8 @@ Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targ
 
 준비 자세와 SAC 실행 PC는 Week9의 `/joint_targets`에 `sensor_msgs/msg/JointState`로 관절 이름과 절대 각도(rad)를 보낸다. 토크는 `/robot/set_torque`(`std_srvs/srv/SetBool`)로 제어한다. Jetson의 `arm_io_feedback`은 Week9 보간과 속도 제한을 사용한다.
 
+공식 준비 자세를 보내는 `JointState`에만 `header.frame_id`를 `ready_pose`로 지정한다. Jetson은 토크를 켠 뒤 첫 정책 목표를 받기 전까지, 이 표시와 공식 준비 관절값이 모두 일치할 때 SAC TCP 작업공간 검사 없이 보간한다. 일반 목표를 받으면 토크를 끌 때까지 SAC 작업공간 검사를 적용한다. 관절 한계와 집게 끝 간섭 검사는 준비 중에도 적용한다.
+
 `/robot/applied_joint_targets`는 실제로 서보에 쓴 각도다. 빈 `position`은 토크 해제 또는 쓰기 실패를 의미한다. 정책의 이전 목표 관측에는 이 피드백을 사용한다. Jetson은 마지막 유효 목표나 서보 피드백이 0.5초 동안 끊기면 토크를 끈다. PC와 Jetson은 각자 로컬 경과 시간으로 데이터 최신성을 판단한다.
 
 A의 학습 실험도 같은 배열 계약을 사용한다. 동봉된 기존 Dry-run 아카이브와 기본 환경은 기존 제어 프로필을 사용한다. 새 실험 아카이브는 함께 저장된 `policy_control.yaml`과 `run.json`의 실제 유효 증분·주기·지연을 사용한다. 새 아카이브의 Dry-run 및 평가는 설정 해시를 대조한다. C의 실측 주기와 지연은 아직 입력되지 않았다. [실험용 설정과 검증](RL_TRAINING.md)

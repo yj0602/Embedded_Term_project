@@ -68,6 +68,8 @@ action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 
 40 ms 실행은 `ros_policy_candidate stream --bundle <경로>`를 사용한다. `--prepare`를 지정하면 준비 자세에 도달한 뒤 같은 루프에서 SAC를 시작한다. `--actions <JSON>`은 직접 Action 입력으로 같은 매핑과 IK를 사용한다. `--execute`를 지정하면 Week9 토크 서비스를 호출하고, `/joint_targets`로 목표를 보내며, 종료 시 토크를 끈다. [실행 명령](REAL_ROBOT_CHECKLIST.md#8-40-ms-연속-정책-제어)
 
+준비 자세 경로는 관절 한계와 작업판 접촉을 검사한다. `--prepare`는 실측 관절값과 적용 목표로 준비 자세 도달을 확인한 뒤 SAC 작업공간을 적용하는 정책 제어로 전환한다. [ROS 2 관절 목표 형식](INTERFACE.md)
+
 이전 목표 관측은 `/robot/applied_joint_targets`에서 가져온다. PC는 Action 스케일과 IK를 적용하고, Jetson의 Week9 드라이버가 모터 속도와 보간을 담당한다. 실물 스트림은 직전 목표에 대한 실측 도달을 기다리지 않고 40 ms마다 새 목표를 계산한다.
 
 `pick_place_sac.ros_policy_candidate`는 40 ms Sensor36 정책 묶음을 사용한다. `/real/joint_states`와 `/robot/applied_joint_targets`는 `sensor_msgs/msg/JointState`, `/pickplace/cube`는 `std_msgs/msg/String`이다. 관절 위치와 같은 샘플에서 `base_link` TCP를 계산한다. `--publish-candidates`로 선택하는 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 후보 토픽이다. 기본 출력은 표준 출력의 JSONL이다.

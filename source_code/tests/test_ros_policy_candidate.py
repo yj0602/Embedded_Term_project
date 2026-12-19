@@ -266,13 +266,17 @@ class CandidateLoopTest(unittest.TestCase):
 
     def test_stream_cli_runs_direct_and_sac_dry_run(self):
         module = "pick_place_sac.ros_policy_candidate"
-        for use_bundle, prepare in ((False, False), (True, False), (True, True)):
-            with self.subTest(bundle=use_bundle, prepare=prepare), TemporaryDirectory() as directory:
+        for use_bundle, prepare, outside in ((False, False, False), (True, False, False),
+                                             (True, True, False), (True, True, True), (True, False, True)):
+            with self.subTest(bundle=use_bundle, prepare=prepare, outside=outside), TemporaryDirectory() as directory:
                 actions_path = Path(directory) / "actions.json"
                 actions_path.write_text(json.dumps([[0., 0., 0., .1, .05, 0.],
                                                     [0., 0., 0., 0., .1, 0.],
                                                     [.1, 0., 0., 0., 0., 0.]]), encoding="utf-8")
-                applied = Q.copy()
+                measured = Q.copy()
+                if outside:
+                    measured[0] = .85  # TCP X ≈ 162 mm, with clear approach to the ready pose.
+                applied = measured.copy()
                 applied[3:5] = [.023, .030]
                 arguments = (["--bundle", "policies/sensor36_v11g_sac"]
                              if use_bundle else ["--actions", str(actions_path)])
@@ -289,7 +293,7 @@ class CandidateLoopTest(unittest.TestCase):
                     now = time.time_ns()
                     sec, nanosec = divmod(now, 10**9)
                     message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec)),
-                                              name=JOINT_NAMES, position=Q, velocity=np.zeros(6), effort=[])
+                                              name=JOINT_NAMES, position=measured, velocity=np.zeros(6), effort=[])
                     subscribers[JOINT_TOPIC](message)
                     subscribers[APPLIED_TARGET_TOPIC](SimpleNamespace(**{**vars(message), "position": applied}))
                     if use_bundle:
@@ -311,15 +315,23 @@ class CandidateLoopTest(unittest.TestCase):
                     with patch.object(sys, "argv", [module, "stream", "--duration", ".2", *arguments]):
                         with self.assertRaises(SystemExit) as exit_status:
                             runpy.run_module(module, run_name="__main__")
-                self.assertEqual(exit_status.exception.code, 0)
                 rows = [json.loads(line) for line in output.getvalue().splitlines()]
-                self.assertGreater(rows[-1]["steps"], 0)
+                self.assertEqual(exit_status.exception.code, 2 if outside and not prepare else 0)
                 self.assertEqual(rows[-1]["commands_sent"], 0)
                 self.assertTrue(all(row["hardware_output"] is False for row in rows[:-1]))
-                if prepare:
+                if outside and prepare:
+                    self.assertEqual(rows[0]["phase"], "prepare_preview")
+                    self.assertLess(rows[0]["start_tcp_xyz_m"][0], .180)
+                    self.assertGreater(rows[0]["goal_tcp_xyz_m"][0], .180)
+                    self.assertFalse(rows[-1]["policy_started"])
+                elif outside:
+                    self.assertEqual(rows[-1]["reason"], "tcp_outside_workspace")
+                elif prepare:
                     self.assertEqual(rows[0]["phase"], "prepare_preview")
                     self.assertEqual(rows[1]["phase"], "policy")
                     self.assertTrue(rows[-1]["policy_started"])
+                if not outside:
+                    self.assertGreater(rows[-1]["steps"], 0)
                 if not use_bundle:
                     np.testing.assert_allclose(rows[0]["applied_rad"][3:5], [.023, .030])
                     np.testing.assert_allclose(rows[0]["goal_rad"][3:5], [.008, .0128])

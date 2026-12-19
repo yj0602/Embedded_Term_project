@@ -20,6 +20,8 @@ APPLIED_TARGET_TOPIC = "/robot/applied_joint_targets"
 WRIST_READBACK_SERVICE = "/robot/read_wrist_registers"
 TARGET_TOPIC = "/joint_targets"
 TORQUE_SERVICE = "/robot/set_torque"
+READY_RAD = np.array([0., -.767, 1.515, 0., 0., .2])
+READY_TARGET_FRAME = "ready_pose"
 COMM_TIMEOUT_S = .5
 DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_v11g_sac/policy_control.yaml"
 ROBOT_MODEL = Path(__file__).resolve().parents[1] / "models/robot.xml"
@@ -197,6 +199,7 @@ class ArmWatchdogMixin:
         self._workspace = np.asarray(workspace, dtype=float)
         self._worktable = worktable
         self._last_target_at = None
+        self._enforce_workspace = False
         self._bus.check_target = self._check_target
         self._bus.verify_torque_off()
         self.destroy_timer(self._control_timer)
@@ -205,7 +208,7 @@ class ArmWatchdogMixin:
 
     def _check_target(self, _raw, sent):
         xyz, orientation = tcp_pose(sent)
-        if np.any((xyz < self._workspace[:, 0]) | (xyz > self._workspace[:, 1])):
+        if self._enforce_workspace and np.any((xyz < self._workspace[:, 0]) | (xyz > self._workspace[:, 1])):
             raise ValueError("tcp_outside_workspace")
         for name, angle in zip(self._config.joint_names, sent, strict=True):
             low, high = self._config.limit_rad[name]
@@ -234,6 +237,11 @@ class ArmWatchdogMixin:
         super()._on_target(message)
         if self._moving_to_target:
             self._last_target_at = now
+            # Only the predefined ready goal can precede workspace enforcement.
+            self._enforce_workspace = self._enforce_workspace or not (
+                message.header.frame_id == READY_TARGET_FRAME and tuple(message.name) == JOINT_NAMES
+                and np.array_equal(message.position, READY_RAD)
+            )
         else:
             self._moving_to_target = was_moving
 
@@ -260,6 +268,8 @@ class ArmWatchdogMixin:
         if self._stale(self._bus.last_read_s, time.monotonic()):
             response.success, response.message = False, "joint_feedback_unavailable"
             return response
+        # Week9 enables torque at the measured pose before receiving the first motion goal.
+        self._enforce_workspace = False
         try:
             self._check_target(self._measured, self._measured)
         except ValueError as exc:
