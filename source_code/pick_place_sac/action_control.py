@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+import mujoco
 import numpy as np
 import yaml
 
@@ -69,9 +70,33 @@ class ActionController:
             or not self.ik["backtrack"] or not all(0 < scale <= 1 for scale in self.ik["backtrack"])
         ):
             raise ValueError("Invalid policy controller bounds or scales")
+        # Base of the XYZ increment: "measured" (default, every policy up to sensor36_v11g_sac): the measured TCP;
+        # "command": the TCP of the last applied joint target (FK), so a joint that settles short of its target
+        # (real shoulder_lift ~0.09 rad, 12/19) leaves a fixed offset the policy can correct instead of a creep.
+        self.xyz_reference = self.config.get("xyz_reference", "measured")
+        if self.xyz_reference not in ("measured", "command"):
+            raise ValueError("xyz_reference must be 'measured' or 'command'")
 
     def joint_positions(self):
         return self.robot.data.qpos[self.qpos_index].copy()
+
+    def command_tcp(self, targets=None):
+        """TCP (base frame) of the arm and wrist at a joint target (default: the applied one), by FK."""
+        data, model = self.robot.data, self.robot.model
+        targets = data.ctrl[self.actuators] if targets is None else np.asarray(targets, dtype=float)
+        index = self.qpos_index[:5]
+        saved = data.qpos[index].copy()
+        data.qpos[index] = targets[:5]
+        mujoco.mj_kinematics(model, data)
+        try:
+            return np.asarray(self.robot.eef_position(), dtype=float).copy()
+        finally:
+            data.qpos[index] = saved
+            mujoco.mj_kinematics(model, data)
+
+    def reference_xyz(self):
+        """Base point of the XYZ action (see xyz_reference)."""
+        return self.command_tcp() if self.xyz_reference == "command" else self.robot.eef_position()
 
     def scale_for_period(self, period_s):
         """Use the same rate caps in SI units for each experimental action period."""
@@ -122,7 +147,7 @@ class ActionController:
         action = self.validate(action)
         data = self.robot.data
         prior = data.ctrl[self.actuators].copy()
-        measured_xyz = self.robot.eef_position()
+        measured_xyz = self.reference_xyz()          # name kept: the measured TCP unless xyz_reference=command
         requested_xyz = measured_xyz + action[:3] * self.xyz_scale
         bounded = np.clip(requested_xyz, self.workspace[:, 0], self.workspace[:, 1])
         wrist_delta = action[3] * self.max_step[4]

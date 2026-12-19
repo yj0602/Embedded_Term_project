@@ -12,7 +12,7 @@ C의 `real_robot_dry_run`은 기존 프로필의 스텝당 증분으로 명령�
 
 ## 현재 정책 환경 계약
 
-`PolicyPickPlaceEnv()`의 기본 Action은 `float32[6]`이고 각 성분 범위는 `[-1, 1]`이다. 순서는 `ΔX, ΔY, ΔZ, Δroll, Δflex, gripper_target`이다. XYZ는 관측된 `gripperframe`의 `base_link` 위치 기준 증분이며 손목 목표는 이전 적용 관절 명령 기준 증분이다. 그리퍼는 연속 절대 관절각 목표다. `action_dim=5`는 flex 성분을 빼고 IK 후보의 TCP 기울기와 연속성으로 flex를 고르는 기존 비교 모드다. 명령 변환에는 Action, 로봇 상태와 명령 한계를 사용한다. 단계 이력은 성공 판정과 보상에 전달한다.
+`PolicyPickPlaceEnv()`의 기본 Action은 `float32[6]`이고 각 성분 범위는 `[-1, 1]`이다. 순서는 `ΔX, ΔY, ΔZ, Δroll, Δflex, gripper_target`이다. XYZ는 관측된 `gripperframe`의 `base_link` 위치 기준 증분이며(12/19부터 제어 설정에 `xyz_reference: command`가 있는 정책은 직전 적용 관절 목표의 FK TCP 기준, [변경 이유](POLICY_INTEGRATION.md#xyz-기준점-변경-1219-결정-재학습-정책부터-적용)) 손목 목표는 이전 적용 관절 명령 기준 증분이다. 그리퍼는 연속 절대 관절각 목표다. `action_dim=5`는 flex 성분을 빼고 IK 후보의 TCP 기울기와 연속성으로 flex를 고르는 기존 비교 모드다. 명령 변환에는 Action, 로봇 상태와 명령 한계를 사용한다. 단계 이력은 성공 판정과 보상에 전달한다.
 
 | 인덱스 | `float32[33]` 필드 | 정규화 및 데이터 제공자 |
 | --- | --- | --- |
