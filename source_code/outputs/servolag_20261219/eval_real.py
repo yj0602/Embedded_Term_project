@@ -76,7 +76,7 @@ def main():
     cases = [] if a.no_central else [("central", s, list(map(float, sp))) for s, sp in HOME]
     cases += [("dev", s, None) for s in range(a.dev_start, a.dev_start + a.dev_count)]
     jobs = [(n, c, split, s, sp, a.control) for n in a.agents for c in a.conds for split, s, sp in cases]
-    with Pool(a.workers) as pool:
+    with Pool(a.workers, maxtasksperchild=8) as pool:  # fresh workers: memory grew on long runs (C, desktop)
         results = pool.map(work, jobs, chunksize=1)
     report = {}
     for n in a.agents:

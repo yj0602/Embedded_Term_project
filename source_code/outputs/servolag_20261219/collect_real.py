@@ -87,7 +87,8 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     seeds = list(range(a.first, a.first + a.count))
-    with Pool(a.workers, initializer=init, initargs=(dict(policy=a.policy, out=str(out), beta=a.beta),)) as pool:
+    with Pool(a.workers, initializer=init, initargs=(dict(policy=a.policy, out=str(out), beta=a.beta),),
+              maxtasksperchild=8) as pool:  # fresh workers: memory grew on long runs (C, desktop)
         rows = []
         for r in pool.imap_unordered(work, seeds):
             rows.append(r)
