@@ -2,7 +2,7 @@
 
 단일 큐브 Pick-and-place의 MuJoCo·SAC 환경과 7조 카메라 인식 모듈을 포함한다. [B 담당 인식 모듈 문서](source_code/perception/README_PERCEPTION.md) · [팀 인터페이스](INTERFACE.md)
 
-**현재 상태와 12/8 실물 연동:** 최종 후보 정책 [`source_code/policies/sensor36_final`](source_code/policies/sensor36_final) · [정책 연동 문서](POLICY_INTEGRATION.md) · [12/8 체크리스트](docs/CHECKLIST_1208.md) · [진행 상황](PROGRESS.md) · [작업 지침](AGENTS.md)
+**현재 상태와 12/8 실물 연동:** 최종 후보 정책 [`source_code/policies/sensor36_v11g_sac`](source_code/policies/sensor36_v11g_sac) (12/10 교체, 이전 `sensor36_widedag_sac`·`sensor36_wide_sac`·`sensor36_dagger_sac`·`sensor36_final`) · [정책 연동 문서](POLICY_INTEGRATION.md) · [12/8 체크리스트](docs/CHECKLIST_1208.md) · [진행 상황](PROGRESS.md) · [작업 지침](AGENTS.md)
 
 ## 실습실 Windows 환경과 Dry-run
 
