@@ -1,0 +1,2 @@
+# Keep the bytes as stored: run.json holds the SHA-256 of policy_control.yaml, so line endings must not change on checkout.
+sensor36_servo*/** -text

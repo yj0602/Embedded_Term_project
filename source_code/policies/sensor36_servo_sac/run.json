@@ -8,7 +8,7 @@
   "history_frames": 0,
   "reset_required": true,
   "control_period_s": 0.04,
-  "control_sha256": "418862e9e4635e328566826be2f1520775de6280a3cebbbb10120a8d3c9d8531",
+  "control_sha256": "2de67c88151f060c593f15a66604ef6b2733eefae9133d7b6f0be6820fb5f5e8",
   "effective_joint_low_rad": [
     -1.91986,
     -1.74532,

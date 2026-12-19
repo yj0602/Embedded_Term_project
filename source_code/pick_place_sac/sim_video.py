@@ -12,6 +12,10 @@ Run from source_code:
       --control policies/sensor36_widedag_sac/policy_control.yaml \
       --calibration policies/sensor36_widedag_sac/calibration.json --seeds 36000-36009 --out outputs/video/dev.mp4
 Official Seeds 0-9 need --official (final evaluation only).
+--servo adds the measured real-robot servo response (real_servo.py: joint response lag, deadband, lift sag;
+"0.04:6:0:1.3:1" is the fit to C's 12/19 log). It is a fixed condition without randomness, so a Seed always gives
+the same trial; the default "0:0:0" leaves the env as trained. The condition is shown on every card and saved in
+the .json.
 """
 
 import argparse
@@ -24,6 +28,7 @@ import tempfile
 
 import numpy as np
 
+from .real_servo import attach as attach_servo, parse_condition
 from .sensor36 import CONTRACT, make_env
 
 WIDTH, HEIGHT, BAR = 1280, 544, 64   # two 640x480 views under a 64-pixel header bar
@@ -119,12 +124,12 @@ def placement_text(p):
     return f"cube x {p['x_m']:.3f} m  y {p['y_m']:+.3f} m  yaw {p['yaw_deg']:+.1f} deg"
 
 
-def record(model, env, video, trial, total, seed, title):
+def record(model, env, video, trial, total, seed, title, note=""):
     obs, info = env.reset(seed=seed)
     place = start_placement(env)
     video.side_camera(env)
     video.write(video.card([f"Trial {trial} / {total}    Seed {seed}", f"Start: {placement_text(place)}",
-                            f"Target: square 50 mm at (0.390, 0.000)    Policy: {title}"]), seconds=1.5)
+                            f"Target: square 50 mm at (0.390, 0.000)    Policy: {title}", note]), seconds=1.5)
     flags = dict.fromkeys(name for name, _ in FLAG_NAMES)
 
     def frame(status):
@@ -154,7 +159,7 @@ def record(model, env, video, trial, total, seed, title):
     return result
 
 
-def summary_card(video, results, title):
+def summary_card(video, results, title, note=""):
     n, ok = len(results), sum(r["success"] for r in results)
     lines = [f"Results  ({title})", "trial  seed   start (x, y, yaw)                 result    end reason    time"]
     colors = {}
@@ -164,6 +169,8 @@ def summary_card(video, results, title):
                      f"{'SUCCESS' if r['success'] else 'FAIL   '}   {r['end_reason']:<12}  {r['time_s']:5.2f} s")
         colors[i + 2] = (120, 230, 120) if r["success"] else (110, 110, 255)
     lines.append(f"Success rate: {ok} / {n}  ({100 * ok / n:.0f} %)")
+    if note:
+        lines.append(note)
     return video.card(lines, colors, scale=.6, step=30)
 
 
@@ -179,31 +186,42 @@ def main():
     parser.add_argument("--seeds", default="36000-36009", help="first-last or a comma list")
     parser.add_argument("--official", action="store_true", help="allow official Seeds 0-9 (final evaluation only)")
     parser.add_argument("--title", help="policy name shown in the video (default: the policy folder name)")
+    parser.add_argument("--servo", default="0:0:0",
+                        help="real servo condition lag_s:deadband_ticks:sag_rad[:response[:gravity_sag]] "
+                             "(0.04:6:0:1.3:1 = fitted to the real robot; default 0:0:0 = none)")
     parser.add_argument("--out", type=Path, required=True, help="output .mp4; .json and .csv are written beside it")
     args = parser.parse_args()
     seeds = parse_seeds(args.seeds)
     if any(seed < 10 for seed in seeds) and not args.official:
         parser.error("Official Seeds 0-9 need --official (final evaluation only)")
+    try:
+        servo = parse_condition(args.servo)
+    except ValueError as error:
+        parser.error(str(error))
     model = SAC.load(args.policy, device="cpu")
     if getattr(model, "sensor36_contract", None) != CONTRACT:
         parser.error("Not a sensor36 policy")
     title = args.title or args.policy.resolve().parent.name
+    note = (f"Real servo model {args.servo}: dead time {1000 * servo['lag_s']:.0f} ms, deadband {servo['deadband_ticks']} "
+            f"ticks, response x{servo['response_scale']:g}, lift sag x{servo['sag_scale']:g}"
+            if any(servo.values()) else "Servo: as simulated (no real servo model)")
     env = make_env(args.control, args.calibration)
+    attach_servo(env, args.servo)
     env.render_mode = "rgb_array"
     fps = round(1 / env.control_period_s)
     video = Video(args.out, fps)
     results = []
     try:
         for trial, seed in enumerate(seeds, 1):
-            results.append(record(model, env, video, trial, len(seeds), seed, title))
+            results.append(record(model, env, video, trial, len(seeds), seed, title, note))
             r = results[-1]
             print(f"trial {trial} seed {seed} {'SUCCESS' if r['success'] else 'FAIL'} {r['end_reason']} {r['time_s']} s", flush=True)
-        video.write(summary_card(video, results, title), seconds=8)
+        video.write(summary_card(video, results, title, note), seconds=8)
     finally:
         video.close()
         env.close()
     ok = sum(r["success"] for r in results)
-    report = dict(policy=str(args.policy), control=str(args.control), seeds=seeds, fps=fps,
+    report = dict(policy=str(args.policy), control=str(args.control), servo=args.servo, seeds=seeds, fps=fps,
                   success=ok, trials=len(results), success_rate=ok / max(1, len(results)), results=results)
     args.out.with_suffix(".json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     with args.out.with_suffix(".csv").open("w", newline="", encoding="utf-8") as f:

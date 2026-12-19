@@ -6,7 +6,8 @@ B(Vision)와 C(실물 제어)가 A의 최종 후보 정책을 호출할 때 맞�
 
 | 폴더 | 내용 | 시뮬레이션 개발 30회 |
 | --- | --- | --- |
-| [`source_code/policies/sensor36_servo_sac`](source_code/policies/sensor36_servo_sac) | **실물 시험 후보 (12/19).** 실측 서보 조건(관절별 지연·데드밴드·lift 처짐)을 무작위로 넣고 v11gP 교사 시연 → 256×3 BC → DAgger 1회 → BC → BC 정규화 SAC 20,000전이 (SHA-256 `59d2e571…`). **`xyz_reference: command` 필요**(아래 절). 중앙 3/3(두 조건) | 지연 없음 30/27/27/24/9/9/**5**, 실물 조건 30/29/29/29/23/20/**9** (v11g는 실물 조건 0/13) |
+| [`source_code/policies/sensor36_servo2_sac`](source_code/policies/sensor36_servo2_sac) | **실물 후보 (12/19 밤).** 교사 v11gR(놓는 지점을 목표 반지름 방향으로 8.5 mm 앞에 둠, 접근·운반 높이 +10 mm) 시연 1500회 → 256×3 BC → DAgger 1회(300회) → BC → BC 정규화 SAC 10,000전이, C 데스크탑 학습 (SHA-256 `88cf0946…`, 원본 `sacr3b_s50121/policy_sac_10000`). **`xyz_reference: command` 필요.** 실물 8회 중 6회 성공(C 육안 판정) | 36030–36059 성공(C 평가): 실물 조건 **24**, 더 나쁜 조건 **22**, 지연 없음 **4** (servo_sac 10·10·3) |
+| [`source_code/policies/sensor36_servo_sac`](source_code/policies/sensor36_servo_sac) | **직전 실물 시험 후보 (12/19).** 실측 서보 조건(관절별 지연·데드밴드·lift 처짐)을 무작위로 넣고 v11gP 교사 시연 → 256×3 BC → DAgger 1회 → BC → BC 정규화 SAC 20,000전이 (SHA-256 `59d2e571…`). **`xyz_reference: command` 필요**(아래 절). 중앙 3/3(두 조건) | 지연 없음 30/27/27/24/9/9/**5**, 실물 조건 30/29/29/29/23/20/**9** (v11g는 실물 조건 0/13) |
 | [`source_code/policies/sensor36_v11g_sac`](source_code/policies/sensor36_v11g_sac) | **지연 없는 시뮬레이션 최종 후보 (12/10).** 실물 조건(서보 지연)에서는 roll 폭주로 0/13. 잡는 높이 11 mm 교사(v11g) 시연 → 256×3 BC → DAgger 1회 → BC → BC 정규화 SAC 25,000전이 (SHA-256 `230880a9…`). 중앙 3/3, 행동 잡음 0.02 19/30 | 30/30/30/30/29/28/**23** (36030–36059: **19**, 36060–36089: **19**) |
 | [`source_code/policies/sensor36_widedag_sac`](source_code/policies/sensor36_widedag_sac) | 직전 후보 (12/9 밤). wide_sac에서 DAgger 1회 더 → 256×3 BC → BC 정규화 SAC 25,000전이 (SHA-256 `d73c78b2…`). 중앙 3/3 | 30/28/28/28/25/20/**20** (36030–36059: **16**, 36060–36089: **18**) |
 | [`source_code/policies/sensor36_wide_sac`](source_code/policies/sensor36_wide_sac) | 직전 후보 (12/9 저녁). 같은 데이터로 actor를 256×3으로 넓힌 BC → BC 정규화 SAC 30,000전이 (SHA-256 `3edbe892…`). 중앙 3/3 | 30/29/29/26/18/16/**14** (36030–36059: **15**, 36060–36089: **13**) |
@@ -14,7 +15,7 @@ B(Vision)와 C(실물 제어)가 A의 최종 후보 정책을 호출할 때 맞�
 | [`source_code/policies/sensor36_final`](source_code/policies/sensor36_final) | 이전 후보 (12/5). BC + BC 정규화 SAC 10,000전이 (SHA-256 `e91fa58e…`). 중앙 1/3 | 24/17/6/5/3/3/**3** (36030–36059: **2**) |
 | [`source_code/policies/sensor36_bc4000`](source_code/policies/sensor36_bc4000) | 비교 기준. BC만 (SHA-256 `34ec2c7d…`) | 24/14/7/3/2/2/**2** |
 
-모든 묶음은 입출력 계약과 `calibration.json`이 같다. `policy_control.yaml`은 `sensor36_servo_sac`만 `xyz_reference: command` 한 줄이 다르고 나머지는 같다(`sensor36_wide_sac`은 신경망만 커졌고 추론 p95 약 1 ms). 실물에서 바꿀 때는 폴더 경로만 바꾸면 된다.
+모든 묶음은 입출력 계약과 `calibration.json`이 같다. `policy_control.yaml`은 `sensor36_servo_sac`·`sensor36_servo2_sac`만 `xyz_reference: command` 한 줄이 다르고 나머지는 같다(`sensor36_wide_sac`은 신경망만 커졌고 추론 p95 약 1 ms). 두 servo 묶음은 `source_code/policies/.gitattributes`로 줄바꿈 변환을 끈다: `run.json`의 `control_sha256`이 Git에 저장된 LF 파일의 해시라서, Windows에서 CRLF로 바뀌면 묶음 검사가 실패한다. 실물에서 바꿀 때는 폴더 경로만 바꾸면 된다.
 
 각 폴더에 `policy.zip`, `policy_control.yaml`(제어 설정), `run.json`(정책·설정 해시, 관절 범위, 작업공간, 40 ms 주기), `calibration.json`(시뮬레이션 보상용)이 있다. 실물 보정값이 달라지면 새 폴더를 만들고 기존 묶음은 고치지 않는다.
 
