@@ -224,6 +224,18 @@ class Week9ControlTests(unittest.TestCase):
         step = np.asarray(last["requested_tcp_xyz_m"]) - tcp_pose(last["applied_rad"])[0]
         np.testing.assert_allclose(step, [.2 * .008 * 1.6, 0., 0.], atol=1e-9)
 
+    def test_measured_jaws_may_dip_three_mm_but_sent_targets_may_not(self):
+        io = LocalWeek9(self)
+        tip = WorktableClearance(0.).lowest_z(io.bus.q, *tcp_pose(io.bus.q)) * 1000
+        higher = io.bus._sent_positions(io.bus.q + [0., -.2, 0., 0., 0., 0.])
+        io.driver._worktable = WorktableClearance(tip + 2.)
+        io.driver._check_target(None, higher)
+        with self.assertRaisesRegex(ValueError, "fingertip_worktable_clearance"):
+            io.driver._check_target(None, io.bus.q)
+        io.driver._worktable = WorktableClearance(tip + 4.)
+        with self.assertRaisesRegex(ValueError, "fingertip_worktable_clearance"):
+            io.driver._check_target(None, higher)
+
     def test_target_on_a_joint_limit_is_not_rejected_by_tick_rounding(self):
         io = LocalWeek9(self)
         target = READY_RAD.copy()

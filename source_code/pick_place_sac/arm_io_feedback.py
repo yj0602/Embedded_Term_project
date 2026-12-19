@@ -26,6 +26,8 @@ READY_WAYPOINT_RAD = np.array([0., -1.067, 1.215, 0., 0., .2])
 READY_TARGET_FRAME = "ready_pose"
 POLICY_TARGET_FRAME = "policy_stream"
 POLICY_PERIOD_S = .04
+# Successful grasps measured the jaws 1.3-4.5 mm above the board, within the error of the FK. Sent targets get none.
+MEASURED_TOLERANCE_M = .003
 READY_SPEED_SCALE = 2.  # Moves before the policy starts. One factor for every joint keeps the checked path.
 COMM_TIMEOUT_S = .5
 DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_v11g_sac/policy_control.yaml"
@@ -242,11 +244,11 @@ class WorktableClearance:
         moving_z = self.hinge_pos @ wrist_up + np.min(np.einsum("ij,j->i", self.moving, moving_up))
         return wrist_z + min(fixed_z, moving_z)
 
-    def check(self, joints, xyz, orientation):
+    def check(self, joints, xyz, orientation, tolerance_m=0.):
         if xyz[2] <= self.safe_z_m:
             raise WorktableInterference("tcp_worktable_clearance")
         clearance = self.lowest_z(joints, xyz, orientation) - self.safe_z_m
-        if not np.isfinite(clearance) or clearance <= 0.:
+        if not np.isfinite(clearance) or clearance <= -tolerance_m:
             raise WorktableInterference(f"fingertip_worktable_clearance: {clearance * 1000:.2f} mm to safe plane")
 
 
@@ -288,7 +290,7 @@ class ArmWatchdogMixin:
             raise ValueError("worktable_z_required")
         self._worktable.check(sent, xyz, orientation)
         if not np.array_equal(self._measured, sent):
-            self._worktable.check(self._measured, *tcp_pose(self._measured))
+            self._worktable.check(self._measured, *tcp_pose(self._measured), MEASURED_TOLERANCE_M)
 
     @staticmethod
     def _stale(stamp, now):
