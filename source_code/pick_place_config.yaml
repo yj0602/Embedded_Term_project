@@ -17,6 +17,7 @@ episode:
   success_hold_time_s: 2.0  # Reserved for the later success detector.
 
 robot:
+  worktable_z_mm: null  # Use the Week9-derived model plane. A number overrides the plane in base_link mm.
   # Same arm and wrist pose as the verified Push reset, for the idle checks only.
   # Order: shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll.
   ready_arm_qpos_rad: [-0.0000521229, -0.767110505, 1.51528516, 0.0, 0.0]

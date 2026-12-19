@@ -1,5 +1,6 @@
 {
   "backend": "yolo",
+  "plane_valid": true,
   "class_name": "cube1",
   "confidence": 0.45,
   "hsv_ranges": [

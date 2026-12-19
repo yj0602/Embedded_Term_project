@@ -15,7 +15,7 @@ import yaml
 from .inference import ACTION_SIZE, CONTRACT, SACInference, normalized_vector
 from .observation import CubeDetection, PolicyObservation
 from .real_robot_feedback import NS_PER_SECOND, aligned_feedback, positive_ns, read_jsonl, vector
-from .real_robot_ik import preview_target, tcp_kinematics
+from .real_robot_ik import preview_target, tcp_in_workspace, tcp_kinematics
 from .record_robot_feedback import JOINT_NAMES
 
 
@@ -133,7 +133,7 @@ class RobotDryRun:
         result["fk_position_error_m"] = fk_error
         if fk_error > FK_POSITION_TOLERANCE_M or approach @ expected_approach < math.cos(FK_AXIS_TOLERANCE_RAD):
             return {**result, "reasons": ["recorded_tcp_and_joint_fk_disagree"]}
-        if np.any(frame.tcp_xyz_m < self.workspace[:, 0]) or np.any(frame.tcp_xyz_m > self.workspace[:, 1]):
+        if not tcp_in_workspace(frame.tcp_xyz_m, self.workspace, check_min_z=not action_only):
             return {**result, "reasons": ["tcp_outside_workspace"]}
 
         self.vision.update(frame)

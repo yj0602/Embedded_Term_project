@@ -6,19 +6,11 @@ SAC 아카이브 식별자는 `pick-place-obs33-action6-v1`이다. 정책 로딩
 
 Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targets`, `/pickplace/cube`를 받아 40 ms마다 추론한다. TCP는 같은 관절 샘플에서 FK로 계산한다. 선택 출력 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 진단 메시지다. 실행과 기록 재생은 [정책 연동 문서](POLICY_INTEGRATION.md#ros-2-후보-출력과-기록-재생)를 따른다.
 
-하드웨어 진단 모드의 1회 관절 목표는 `/robot/diagnostic_joint_targets`의 `sensor_msgs/msg/JointState`로 보낸다. 명령은 여섯 관절의 절대 각도(rad)다. Jetson이 `/robot/diagnostic_status`의 `std_msgs/msg/String`으로 발급한 일회용 토큰을 목표의 `header.frame_id` 또는 `/robot/diagnostic_heartbeat`의 `std_msgs/msg/Header.frame_id`에 넣는다. 이 진단 토픽에서 `frame_id`는 좌표계 이름 대신 토큰을 운반한다. Jetson의 `arm_io_feedback --diagnostic`이 이 인터페이스를 연다.
+준비 자세와 SAC 실행 PC는 Week9의 `/joint_targets`에 `sensor_msgs/msg/JointState`로 관절 이름과 절대 각도(rad)를 보낸다. 토크를 켜거나 명시적으로 해제할 때는 `/robot/set_torque`(`std_srvs/srv/SetBool`)를 사용한다. `/robot/hold`(`std_srvs/srv/Trigger`)는 남은 이동을 취소하고 마지막 전송 목표의 유지 상태를 확인한다.
 
-Jetson의 `--diagnostic --action-session`은 같은 토픽으로 한 세션에 여러 목표를 순차 수락한다. 상태의 `action_session`과 `ready_for_target`은 세션 지원 여부와 다음 목표 수락 가능 여부를 나타낸다. 다음 목표는 직전 목표의 관절 도달 후 수락한다.
+준비 경로에는 `header.frame_id=ready_pose`를 지정하고 Week9 타이머를 사용한다. `header.frame_id=policy_stream`이면 40 ms 타이머마다 최신 목표에 Week9 관절별 속도 제한을 한 번 적용한다. PC와 Jetson은 Week9 기반 모델의 작업판 상면을 공유한다. `source_code/pick_place_config.yaml`의 `robot.worktable_z_mm`에 숫자가 있으면 양쪽에서 그 값을 사용한다. 실측 자세와 전송 후보의 턱 최저점을 같은 `base_link` 작업판 평면에 대조하며, 정책 TCP 작업공간은 별도로 적용한다.
 
-최종 정책의 `arm_io_feedback --policy-control`은 같은 목표 토픽과 토크 서비스를 사용한다. 상태의 `policy_control`과 `applied_rad`는 정책 모드와 해당 토큰 발급 시 실제 전송된 관절 목표를 나타낸다. PC는 40 ms 타이머에서 최신 실측과 전송 목표로 Action을 계산한다. Jetson은 발급 순서가 지난 토큰을 거부하고 새 목표가 끊기면 로컬 watchdog으로 토크를 해제한다.
-
-정책 실행은 토큰에 연결된 `applied_rad`를 시작과 실행에 모두 사용한다. 별도 heartbeat는 단발·순차 진단에서 사용한다. `/robot/applied_joint_targets`는 기록·후보 및 Dry-run용으로 계속 제공한다.
-
-단발 진단 상태의 `accepted_ros_ns`와 `ticket_to_accept_ms`는 Jetson의 명령 수락 기록이다. 절대 시각 동기화 없이 PC와 Jetson 사이의 전달 지연 상한을 계산하는 데 사용한다.
-
-XYZ 스트림에서 팔 관절의 실제 속도는 Week9 보간으로 제한한다. PC와 Jetson은 실측 기준의 목표 선행량을 제한한다. 스트림의 `requested_tcp_xyz_m`, `goal_tcp_xyz_m`, `tcp_xyz_m`은 각각 요청, PC 제한 후 후보, 실측 관절 FK의 TCP를 나타낸다. `applied_tcp_xyz_m`은 마지막 전송 관절 목표의 FK다.
-
-`--diagnostic --action-session --workspace-entry`는 작업공간 진입용 진단 모드다. 같은 토픽과 토큰을 사용하며 상태의 `workspace_entry`로 양쪽 모드를 확인한다. 정책 실행 전에 작업자가 빈손 경로를 확인하고 별도 회차로 실행한다.
+`/robot/applied_joint_targets`는 서보에 전송한 각도다. 빈 `position`은 적용 목표를 정책에 사용할 수 없음을 나타낸다. 유효 목표나 서보 피드백이 0.5초 끊기거나 구동이 차단되면 Jetson이 남은 이동을 취소하고 새 목표를 받지 않는다. PC는 종료 시 `/robot/hold`를 호출하고 최초 Jetson 정지 사유를 `stop_reason`에, 서보 목표·토크 확인 결과를 `hold_confirmed`에 기록한다. 토크 해제는 팔이 지지된 상태에서 C가 요청한다.
 
 A의 학습 실험도 같은 배열 계약을 사용한다. 동봉된 기존 Dry-run 아카이브와 기본 환경은 기존 제어 프로필을 사용한다. 새 실험 아카이브는 함께 저장된 `policy_control.yaml`과 `run.json`의 실제 유효 증분·주기·지연을 사용한다. 새 아카이브의 Dry-run 및 평가는 설정 해시를 대조한다. C의 실측 주기와 지연은 아직 입력되지 않았다. [실험용 설정과 검증](RL_TRAINING.md)
 

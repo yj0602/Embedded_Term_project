@@ -34,13 +34,14 @@ def main():
     cam = (HomographyCamera(a.calibration)
            if a.experimental_homography
            else Camera.load(a.calibration))
-    detector = Detector(a.model, cam, json.loads(Path(a.settings).read_text(encoding='utf-8')), a.device, a.backend)
+    settings = json.loads(Path(a.settings).read_text(encoding='utf-8'))
+    detector = Detector(a.model, cam, settings, a.device, a.backend)
     print(f'perception backend: {detector.backend}')
 
     class VisionNode(Node):
         def __init__(self):
             super().__init__('team7_vision')
-            self.declare_parameter('plane_valid', False)
+            self.declare_parameter('plane_valid', settings.get('plane_valid') is True)
             self.freshness = Freshness(a.max_age_s, a.future_tolerance_s)
             self.bridge = CvBridge()
             image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
