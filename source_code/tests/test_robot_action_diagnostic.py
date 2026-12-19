@@ -262,7 +262,8 @@ class Week9ControlTests(unittest.TestCase):
         import mujoco
         from pick_place_sac.env import PickPlaceEnv
 
-        check = WorktableClearance(-5.)
+        check = WorktableClearance()
+        self.assertEqual(check.safe_z_m, 0.)
         with PickPlaceEnv() as env:
             model, data = env.model, env.data
             joints = [int(model.joint(name).qposadr[0]) for name in JOINT_NAMES]

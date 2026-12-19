@@ -63,5 +63,9 @@ B가 작성한다.
 
 ## C: 실물 제어
 
+- `stream --prepare`가 한 제어 루프에서 공식 준비 자세와 SAC를 이어 보낸다. Jetson은 Week9 턱 모델과 Week6에서 가져온 기본 Z 하한 0 mm로 실측 및 전송 후보의 여유를 확인한다. 별도 설치에서 하한을 확인했을 때만 `--worktable-z-mm`으로 바꿀 수 있다. [실행 절차](REAL_ROBOT_CHECKLIST.md#6-jetson과-pc-연결)
+
+- 실물 인식 설정 `vision_real.json`으로 노드를 시작하면 ROS 2 `plane_valid`가 `true`로 초기화된다. 실행 중에는 같은 ROS 파라미터로 제어한다.
+
 - 준비 자세와 40 ms SAC를 Week9의 `/joint_targets` 및 `/robot/set_torque`에 통합했다. PC는 정책 Action → IK → 관절 목표를 계산하고 Jetson은 관절 제한·속도·보간과 로컬 통신 감시를 담당한다. 토큰·세션·중간 목표 도달 대기 경로를 제거했다. [실행 절차](REAL_ROBOT_CHECKLIST.md#6-jetson과-pc-연결)
 - Week9 원본 모의 시험에서 단일 준비 목표와 SAC 스트림, 토크 해제, 명령·피드백 단절 정지를 확인했다. 실물 시연은 별도 확인한다.

@@ -23,6 +23,8 @@ TORQUE_SERVICE = "/robot/set_torque"
 COMM_TIMEOUT_S = .5
 DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_v11g_sac/policy_control.yaml"
 ROBOT_MODEL = Path(__file__).resolve().parents[1] / "models/robot.xml"
+# Week6 pose_range_limit.Z_LIMIT lower bound, applied to the jaw envelope here.
+DEFAULT_WORKTABLE_Z_MM = 0.
 
 # STS registers 40–66 cover torque, goal position, present position and moving.
 STS_TORQUE_ENABLE = 40
@@ -163,7 +165,7 @@ def _jaw_geometry():
 class WorktableClearance:
     """Compare the Week9 jaw geometry against a measured safe Z plane."""
 
-    def __init__(self, safe_z_mm):
+    def __init__(self, safe_z_mm=DEFAULT_WORKTABLE_Z_MM):
         if not np.isfinite(safe_z_mm):
             raise ValueError("Worktable Z must be finite")
         self.safe_z_m = safe_z_mm / 1000.
@@ -294,16 +296,14 @@ def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control", type=Path, default=DEFAULT_CONTROL,
                         help="Policy control YAML for the TCP workspace")
-    parser.add_argument("--worktable-z-mm", type=float, metavar="Z_MM",
-                        help="Safe Z plane in base_link mm: highest measured board Z plus site clearance.")
+    parser.add_argument("--worktable-z-mm", type=float, metavar="Z_MM", default=DEFAULT_WORKTABLE_Z_MM,
+                        help="Override the jaw safety plane in base_link mm (Week6 default: 0 mm).")
     options, ros_args = parser.parse_known_args(args)
     workspace = yaml.safe_load(options.control.read_text(encoding="utf-8"))["tcp_workspace_m"]
-    worktable = None
-    if options.worktable_z_mm is not None:
-        try:
-            worktable = WorktableClearance(options.worktable_z_mm)
-        except (OSError, ValueError, AttributeError, ElementTree.ParseError) as exc:
-            parser.error(f"Cannot configure worktable check: {exc}")
+    try:
+        worktable = WorktableClearance(options.worktable_z_mm)
+    except (OSError, ValueError, AttributeError, ElementTree.ParseError) as exc:
+        parser.error(f"Cannot configure worktable check: {exc}")
 
     import rclpy
     from ament_index_python.packages import get_package_share_directory
@@ -329,8 +329,7 @@ def main(args=None):
         })
         bus = AppliedTargetBus(FeetechBus(config), config.joint_names)
         node = ArmIo(bus, config, workspace=workspace, worktable=worktable)
-        if worktable is None:
-            node.get_logger().warning("Feedback only: pass --worktable-z-mm to enable torque")
+        node.get_logger().info(f"Jaw safety plane: {options.worktable_z_mm:g} mm in base_link")
         publisher = node.create_publisher(JointState, APPLIED_TARGET_TOPIC, 10)
 
         def publish(positions):

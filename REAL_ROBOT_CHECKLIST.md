@@ -13,7 +13,7 @@
 
 ## 2. 기준좌표, TCP와 도달 범위
 
-- [ ] 작업판을 기준으로 `base_link` 원점·+X·+Y와 작업면 높이를 계측한다. 인쇄 기준점 `(0.270, 0.000) m`을 베이스 원점으로 쓰지 않는다. 목표 중심과 50 × 50 mm 테두리를 실측한다.
+- [ ] 작업판의 격자와 빨간 인쇄 기준점 `(0.270, 0.000) m`으로 카메라 좌표와 로봇의 +X·+Y 방향을 맞춘다. 인쇄 기준점과 로봇 베이스 원점을 구분한다. 목표 중심과 50 × 50 mm 테두리를 확인한다.
 - [ ] 실물 FK의 TCP 원점과 TCP 축을 팀원과 지정한다. 보정된 표식이나 측정 지그를 두고 안전한 여러 자세에서 FK와 실측 위치를 대조한다. 그리퍼 양쪽 접촉 면의 중점을 동일한 파지 깊이에서 측정해 TCP→파지점의 위치·방향 오프셋을 기록한다. 개도 또는 손목 각도에 따른 차이도 남긴다.
 - [ ] 정지 자세에서 그리퍼 하단과 작업판 여유를 확인한다. 빈 손으로 준비 → 파지 상공 → 파지 높이 → 운반 높이 → 목표 상공 → 하강 → 개방·후퇴의 구간을 저속으로 나눠 확인한다. 목표 `(0.390, 0.000) m` 주변에서는 각 구간의 손목·앞팔·고정 프레임 가동 여유와 관절 한계를 기록한다.
 - [ ] 절대 Z 수치는 현장 작업면 높이와 TCP 보정값으로 다시 계산한다. 손목 포화, 실제 목표 오차, 흔들림, 반복 충돌, 비정상 소리 또는 전류가 나오면 해당 구간을 중단한다.
@@ -61,6 +61,10 @@ ros2 topic echo --once /real/joint_states sensor_msgs/msg/JointState
 
 `/arm_io` 하나를 확인한다. 명령은 Week9 `/joint_targets`의 `JointState`이며 각도 단위는 rad다. 모터 보간, 속도와 관절 한계는 Jetson이 담당한다. 실행 CLI는 첫 목표를 계산한 후 토크를 켜고, 종료할 때 토크 해제를 확인한다. 유효한 목표나 관절 피드백이 0.5초 끊기면 Jetson이 토크를 해제한다.
 
+Week6의 `pose_range_limit.Z_LIMIT` 하한인 `0 mm`를 기본값으로 사용한다. Week6은 TCP 목표를 이 값으로 제한했다. 프로젝트의 Jetson은 집게 끝의 접촉을 막기 위해 양쪽 턱의 Week9 STL 형상으로 계산한 최저점을 같은 기준에 대조한다. 이 값은 실물 작업판의 높이를 측정한 결과가 아니다. 격자로 카메라 XY를 맞춘 뒤, 빈손으로 실제 집게와 판 사이 여유를 확인한다. 다른 설치에서 실험실이 별도 하한을 정했을 때만 `--worktable-z-mm`으로 지정한다.
+
+기본 하한은 일부 낮은 파지 자세를 차단할 수 있다. 개발 Seed 36000의 성공 시뮬레이션에서도 모델 집게 끝은 23주기 동안 0 mm 아래였고, 최저 Z는 약 −3.74 mm였다. 시뮬레이션 작업판은 약 −4.85 mm에 있다.
+
 수동 정지는 아래 서비스를 사용한다. Jetson이나 버스 자체에 접근할 수 없는 상황에서는 현장의 물리 정지 수단을 사용한다.
 
 ```bash
@@ -79,7 +83,7 @@ ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: false}'
 ../.venv/bin/python -B -m pick_place_sac.robot_action_diagnostic --live --ready-pose --execute
 ```
 
-실행은 공식 관절 목표를 Week9에 보낸다. 실측 최대 오차가 0.012 rad 이내면 완료한다. 완료 또는 중단 뒤 토크를 끈다. `status: settled`와 `torque_off_confirmed: true`를 확인하고, 토크 해제로 자세가 처졌으면 정책 시작 전에 준비 자세를 다시 확인한다.
+단독 준비 자세 실행은 실측 최대 오차가 0.02 rad 이내면 완료하고 토크를 끈다. 정책으로 바로 이어가려면 다음 절의 `--prepare`를 사용한다.
 
 ## 8. 40 ms 연속 정책 제어
 
@@ -88,14 +92,16 @@ PC에서 큐브 검출을 확인하고 SAC Dry-run을 실행한다. 유효한 �
 ```bash
 ros2 topic echo --once /pickplace/cube std_msgs/msg/String
 ../.venv/bin/python -B -m pick_place_sac.ros_policy_candidate stream \
-  --bundle policies/sensor36_v11g_sac --duration 3
+  --bundle policies/sensor36_v11g_sac --prepare --duration 3
 ```
 
-담당자가 작업공간과 큐브 배치를 확인한 뒤 같은 Jetson 드라이버에 정책을 연결한다.
+Dry-run에서 현재 자세가 준비 자세와 다르면 경로만 표시한다. 이미 준비 자세에 있으면 실제 센서로 정책 후보까지 출력한다. 담당자가 작업공간과 큐브 배치를 확인한 뒤 같은 Jetson 드라이버에 정책을 연결한다.
 
 ```bash
 ../.venv/bin/python -B -m pick_place_sac.ros_policy_candidate stream \
-  --bundle policies/sensor36_v11g_sac --duration 30 --execute
+  --bundle policies/sensor36_v11g_sac --prepare --duration 30 --execute
 ```
+
+통합 실행은 준비 단계에서 토크를 켜고, 실측·적용 목표와 카메라가 준비되면 토크를 유지한 채 SAC로 넘어간다. 준비 또는 센서 확인에 실패하거나 Ctrl+C로 중단하면 토크를 끈다. 정책 시간은 첫 SAC Action부터 계산한다.
 
 직접 Action은 `--bundle` 대신 `--actions <actions.json>`을 사용한다. 배열 순서는 XYZ, Wrist Roll, Wrist Flex, 그리퍼이며 그리퍼 Action의 `+1`은 열기, `-1`은 닫기다. 정책과 직접 입력은 같은 IK를 사용한다. 실물 스트림의 최종 속도 제한은 Week9 보간에서 적용한다. 로그의 `requested_tcp_xyz_m`, `goal_tcp_xyz_m`, `tcp_xyz_m`은 요청, IK 관절 목표의 TCP, 실측 FK다.
