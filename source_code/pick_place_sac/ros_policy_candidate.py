@@ -309,7 +309,7 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
         if prepare and policy_started_at is not None and clock() - policy_started_at >= duration:
             raise StopIteration
 
-        prior = np.asarray(applied.value, dtype=float)
+        prior = np.clip(np.asarray(applied.value, dtype=float), *limits)  # Ticks can round past a joint limit.
         measured = np.asarray(joint.value, dtype=float)
         measured_xyz, _ = tcp_pose(measured)
         state, xyz = joint, measured_xyz
