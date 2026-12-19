@@ -15,7 +15,7 @@
 
 | 역할 | 상태 | 다음 작업 |
 | --- | --- | --- |
-| A (RL·MuJoCo·SAC) | **12/10 최종 후보 교체:** [`source_code/policies/sensor36_v11g_sac`](source_code/policies/sensor36_v11g_sac). 중앙 3/3, 개발 90회 61/90 성공(68%, 세 배치), 행동 잡음 0.02 19/30. 직전 `sensor36_widedag_sac` 54/90·잡음 9/30. 입출력 계약·제어 설정·`calibration.json`은 이전과 같다(폴더만 바꾸면 된다) | C 실물 시험 결과(작업대 높이 차이 약 77 mm의 원인, 명령 지연·서보 데드밴드 실측, 시도별 로그)를 보고 결정한다: 현재 후보 유지 / 예비 후보 `sacrobdag_s43011` 교체 / 실물 조건을 반영한 재학습. 그때까지 학습은 보류 |
+| A (RL·MuJoCo·SAC) | **12/19 실물 시험 후보:** [`source_code/policies/sensor36_servo_sac`](source_code/policies/sensor36_servo_sac) (`xyz_reference: command` 필요). 실측 서보 조건(지연·데드밴드·lift 처짐)으로 재학습한 BC 정규화 SAC. 중앙 3/3(지연 없음·실물 조건), 개발 30회 성공 5·9, 운반까지 24·29. 기존 `sensor36_v11g_sac`는 지연 없는 시뮬레이션 23/30이지만 실물 조건 0/13(roll 폭주). 상세: [A 진행 기록](docs/progress/A_PROGRESS_LOG.md) | C 실물 시험 결과 확인. 안착·2초 유지 실패(놓는 순간 모서리가 영역 밖 0.1–1.5 mm) 진단 → 교사 놓기 수정 → 재학습. 공식 Seed 영상 조건(지연 없음 / 실측 서보 모델)은 팀 결정 |
 | B (Vision) | B가 작성 | 12/8 YOLO 개선·실물 검출 확인 |
 | C (실물 제어) | C가 작성 | 12/8 실물 연동·안전 점검 |
 
