@@ -10,8 +10,8 @@ import numpy as np
 import yaml
 
 from .arm_io_feedback import (
-    COMM_TIMEOUT_S, DEFAULT_CONTROL, POLICY_PERIOD_S, POLICY_TARGET_FRAME, READY_RAD, READY_TARGET_FRAME,
-    READY_WAYPOINT_RAD, TARGET_TOPIC, TORQUE_SERVICE, WorktableClearance, WorktableInterference,
+    COMM_TIMEOUT_S, DEFAULT_CONTROL, HOLD_SERVICE, POLICY_PERIOD_S, POLICY_TARGET_FRAME, READY_RAD, READY_TARGET_FRAME,
+    READY_WAYPOINT_RAD, TARGET_TOPIC, TORQUE_SERVICE, WorktableClearance, WorktableInterference, load_worktable_z_mm,
 )
 from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, tcp_pose
 from .record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, joint_message_record
@@ -60,11 +60,13 @@ class RosJointControl:
         node.create_subscription(JointState, APPLIED_TARGET_TOPIC,
                                  lambda msg: self.receive_joint(msg, APPLIED_TARGET_TOPIC), 1)
         if execute:
-            from std_srvs.srv import SetBool
+            from std_srvs.srv import SetBool, Trigger
 
             self.target_pub = self.node.create_publisher(JointState, TARGET_TOPIC, 1)
             self.torque_client = self.node.create_client(SetBool, TORQUE_SERVICE)
             self.torque_request = SetBool.Request
+            self.hold_client = self.node.create_client(Trigger, HOLD_SERVICE)
+            self.hold_request = Trigger.Request
 
     def receive_joint(self, message, topic):
         record = joint_message_record(message, topic, self.node.get_clock().now().nanoseconds)
@@ -92,7 +94,7 @@ class RosJointControl:
         targets = self.node.get_subscriptions_info_by_topic(TARGET_TOPIC)
         applied = self.node.get_publishers_info_by_topic(APPLIED_TARGET_TOPIC)
         return ([e.node_name for e in targets] == [e.node_name for e in applied] == ["arm_io"]
-                and self.torque_client.service_is_ready())
+                and self.torque_client.service_is_ready() and self.hold_client.service_is_ready())
 
     def send_target(self, angles, *, preparing=False, policy=False):
         message = self.joint_type()
@@ -104,17 +106,24 @@ class RosJointControl:
         message.position = angles
         self.target_pub.publish(message)
 
-    def set_torque(self, enabled):
-        future = self.torque_client.call_async(self.torque_request(data=enabled))
+    def _service(self, client, request, name):
+        future = client.call_async(request)
         until = time.monotonic() + SERVICE_TIMEOUT_S
         while not future.done() and time.monotonic() < until:
             self.spin()
         if not future.done():
-            raise RuntimeError("torque_service_response_unavailable")
-        response = future.result()
+            raise RuntimeError(f"{name}_service_response_unavailable")
+        return future.result()
+
+    def set_torque(self, enabled):
+        response = self._service(self.torque_client, self.torque_request(data=enabled), "torque")
         if not response.success:
             raise RuntimeError(response.message)
         return response.message
+
+    def hold(self):
+        response = self._service(self.hold_client, self.hold_request(), "hold")
+        return response.success, response.message
 
 
 def run_targets(io, next_goal, *, execute=False, duration=None, emit=print_record, clock=time.monotonic):
@@ -153,7 +162,7 @@ def run_targets(io, next_goal, *, execute=False, duration=None, emit=print_recor
             goal, row = result
             if execute:
                 if not torque_requested:
-                    torque_requested = True  # Still request OFF if ON was sent but its reply is lost.
+                    torque_requested = True  # Also request hold if the ON reply is lost.
                     io.set_torque(True)
                 io.send_target(np.asarray(goal, dtype=float).tolist(), preparing=row["phase"] == "prepare",
                                policy=row["phase"] == "policy")
@@ -171,29 +180,32 @@ def run_targets(io, next_goal, *, execute=False, duration=None, emit=print_recor
     finally:
         if torque_requested:
             try:
-                stop_reason = io.set_torque(False)
-                confirmed = True
-            except (RuntimeError, KeyboardInterrupt) as exc:
-                stop_reason = str(exc)
+                confirmed, stop_reason = io.hold()
+            except (Exception, KeyboardInterrupt) as exc:
+                stop_reason = str(exc) or "hold_interrupted"
                 confirmed = False
-    return dict(reason=reason, steps=steps, commands_sent=sent, torque_off_confirmed=confirmed,
+            if reason == "completed" and stop_reason != "holding":
+                reason = stop_reason
+    return dict(reason=reason, steps=steps, commands_sent=sent, hold_confirmed=confirmed,
                 stop_reason=stop_reason)
 
 
-def ready_path_checker(control):
-    """Check non-jaw links against the modeled board and jaws against the Jetson default."""
+def ready_path_checker(control, worktable_z_mm=None):
+    """Check links and jaws against one plane in base_link."""
     import mujoco
     from .env import PickPlaceEnv
 
     with PickPlaceEnv() as env:
         model = env.model
+        floor = model.geom("floor").id
+        worktable = WorktableClearance(env.surface_z_m * 1000 if worktable_z_mm is None else worktable_z_mm)
+        model.geom_pos[floor] += env._base_rotation()[:, 2] * (worktable.safe_z_m - env.surface_z_m)
     data = mujoco.MjData(model)
+    mujoco.mj_setConst(model, data)
     joints = [model.joint(name) for name in JOINT_NAMES]
     indices = [int(joint.qposadr[0]) for joint in joints]
     moving_root = int(joints[0].bodyid[0])
-    floor = model.geom("floor").id
     jaw_bodies = {model.body(name).id for name in ("gripper", "moving_jaw_so101_v1")}
-    jaw_clearance = WorktableClearance()
 
     low, high = np.asarray([control["joint_limits_rad"][name] for name in JOINT_NAMES]).T
 
@@ -214,7 +226,7 @@ def ready_path_checker(control):
             if body == moving_root:
                 raise WorktableInterference("ready_pose_modeled_worktable_contact")
         xyz, rotation = tcp_pose(pose)
-        jaw_clearance.check(pose, xyz, rotation)
+        worktable.check(pose, xyz, rotation)
         return xyz
 
     return check
@@ -295,7 +307,8 @@ def main():
     if args.execute and not args.live:
         parser.error("--execute requires --live")
     try:
-        check = ready_path_checker(yaml.safe_load(args.control.read_text(encoding="utf-8")))
+        check = ready_path_checker(yaml.safe_load(args.control.read_text(encoding="utf-8")),
+                                   load_worktable_z_mm())
         if args.live:
             import rclpy
             from rclpy.signals import SignalHandlerOptions
@@ -310,11 +323,11 @@ def main():
         else:
             result = dict(status="dry_run", reason="completed", hardware_output=False,
                           **ready_path(args.joint_rad, check))
-    except (OSError, TypeError, ValueError, KeyError, ImportError) as exc:
+    except (OSError, TypeError, ValueError, KeyError, ImportError, yaml.YAMLError) as exc:
         parser.error(str(exc))
     print_record(result)
     return 0 if (result["reason"] == "completed"
-                 and (not result["hardware_output"] or result["torque_off_confirmed"])) else 2
+                 and (not result["hardware_output"] or result["hold_confirmed"])) else 2
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@
 
 ## 6. Jetson과 PC 연결
 
-Jetson에서 기존 드라이버를 먼저 종료한다. 프로젝트 `source_code`에서 실행하며 준비 자세와 SAC에 같은 드라이버를 사용한다.
+팔이 지지된 상태에서 기존 드라이버의 토크를 해제하고 종료한다. 새 드라이버를 시작한 뒤에도 활성 토크와 자세 유지가 확인될 때까지 팔을 지지한다. 프로젝트 `source_code`에서 준비 자세와 SAC에 같은 Jetson 드라이버를 사용한다. 실습과 같은 로봇·작업판 장착 상태에서는 `robot.worktable_z_mm: null`인 기본 설정으로 실행한다. PC와 Jetson이 같은 모델의 작업판 상면을 사용한다. 설치가 바뀌었으면 그 설치에서 확인한 높이를 기존 `source_code/pick_place_config.yaml`에 지정한다.
 
 ```bash
 # Jetson
@@ -59,21 +59,18 @@ ros2 topic info /joint_targets --verbose
 ros2 topic echo --once /real/joint_states sensor_msgs/msg/JointState
 ```
 
-`/arm_io` 하나를 확인한다. 명령은 Week9 `/joint_targets`의 `JointState`이며 각도 단위는 rad다. PC와 Jetson에서 이번 제어 변경을 함께 적용한다. 모터 보간, 속도와 관절 한계는 Jetson이 담당한다. 실행 CLI는 첫 목표를 계산한 후 토크를 켜고, 종료할 때 토크 해제를 확인한다. 유효한 목표나 관절 피드백이 0.5초 끊기면 Jetson이 토크를 해제한다.
+`/arm_io` 하나를 확인한다. 명령은 Week9 `/joint_targets`의 `JointState`이며 각도 단위는 rad다. PC와 Jetson을 함께 갱신한다. 기본 검사 평면은 Week9 기반 모델의 작업판 상면인 약 −4.85 mm다. Week6의 0 mm는 TCP 목표 하한이었다. Jetson은 선택한 작업판 평면과 양쪽 턱의 최저점을 비교한다. 작업판·매트·베이스 장착 높이나 기울기가 모델과 다르면 실제 간섭 여부는 설치를 확인해야 판단할 수 있다.
 
-Week6의 `pose_range_limit.Z_LIMIT` 하한인 `0 mm`를 기본값으로 사용한다. Week6은 TCP 목표를 이 값으로 제한했다. 프로젝트의 Jetson은 집게 끝의 접촉을 막기 위해 양쪽 턱의 Week9 STL 형상으로 계산한 최저점을 같은 기준에 대조한다. 이 값은 실물 작업판의 높이를 측정한 결과가 아니다. 격자로 카메라 XY를 맞춘 뒤, 빈손으로 실제 집게와 판 사이 여유를 확인한다. 다른 설치에서 실험실이 별도 하한을 정했을 때만 `--worktable-z-mm`으로 지정한다.
-
-기본 하한은 일부 낮은 파지 자세를 차단할 수 있다. 개발 Seed 36000의 성공 시뮬레이션에서도 모델 집게 끝은 23주기 동안 0 mm 아래였고, 최저 Z는 약 −3.74 mm였다. 시뮬레이션 작업판은 약 −4.85 mm에 있다.
-
-수동 정지는 아래 서비스를 사용한다. Jetson이나 버스 자체에 접근할 수 없는 상황에서는 현장의 물리 정지 수단을 사용한다.
+PC 정상 종료와 오류 종료는 `/robot/hold`를 사용한다. Jetson은 남은 이동을 취소하고 마지막 전송 목표를 유지한다. 명령이나 관절 피드백이 0.5초 동안 끊겨도 같은 방식으로 새 이동을 차단한다. `hold_confirmed`는 각 서보의 목표·토크 레지스터 확인 결과다. `stop_reason`에 Jetson 최초 정지 원인이 남는다. 유지가 확인되지 않거나 전원이 끊기면 현장 물리 지지·정지 절차를 사용한다. 명시적인 토크 해제는 팔을 지지한 상태에서 실행한다. Jetson 드라이버를 내리기 전에도 동일한 절차로 토크 해제를 확인한다.
 
 ```bash
+ros2 service call /robot/hold std_srvs/srv/Trigger '{}'
 ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: false}'
 ```
 
 ## 7. 공식 준비 자세로 이동
 
-목표는 관절 순서대로 `[0, -0.767, 1.515, 0, 0, 0.2] rad`이며 TCP는 약 `[225, 0, 15] mm`다. 빈손에서 실측 시작 자세와 작업판, 팔 링크, 케이블 여유를 확인한다. 미리보기는 Week9 명목 관절 속도로 움직일 때 관절 한계, MuJoCo 작업판(−4.85 mm)과 팔 링크의 접촉, 기본 안전 평면(0 mm)과 집게의 간섭을 검사한다. 직접 경로가 작업판과 간섭하면 고정 중간 자세 `[0, -1.067, 1.215, 0, 0, 0.2] rad`를 거치는 두 구간을 확인한다. `waypoint_rad`가 있으면 그 자세를 먼저 보낸다. PC 미리보기의 집게 평면은 기본값이며 Jetson은 실측 자세와 전송 자세를 자체 설정값으로 검사한다. 첫 정책 목표부터 Jetson은 SAC TCP 작업공간을 검사한다.
+목표는 관절 순서대로 `[0, -0.767, 1.515, 0, 0, 0.2] rad`이며 TCP는 약 `[225, 0, 15] mm`다. 빈손에서 실측 시작 자세와 작업판, 팔 링크, 케이블 여유를 확인한다. 미리보기는 Week9 명목 관절 속도로 움직일 때 관절 한계, 같은 작업판 평면에 대한 팔 링크·집게의 간섭을 검사한다. 설정값을 비워 두면 미리보기와 실물 제어에서 모두 MuJoCo 작업판을 사용한다. 직접 경로가 작업판과 간섭하면 고정 중간 자세 `[0, -1.067, 1.215, 0, 0, 0.2] rad`를 거치는 두 구간을 확인한다. `waypoint_rad`가 있으면 그 자세를 먼저 보낸다. 실물 준비와 Jetson은 같은 모델 또는 설정 높이를 사용한다. 첫 정책 목표부터 Jetson은 SAC TCP 작업공간을 검사한다.
 
 ```bash
 # PC, source_code
@@ -83,7 +80,7 @@ ros2 service call /robot/set_torque std_srvs/srv/SetBool '{data: false}'
 ../.venv/bin/python -B -m pick_place_sac.robot_action_diagnostic --live --ready-pose --execute
 ```
 
-단독 준비 자세 실행은 실측 최대 오차가 0.02 rad 이내면 완료하고 토크를 끈다. 정책으로 바로 이어가려면 다음 절의 `--prepare`를 사용한다.
+단독 준비 자세 실행은 실측 최대 오차가 0.02 rad 이내면 완료하고 자세를 유지한다. 정책으로 바로 이어가려면 다음 절의 `--prepare`를 사용한다.
 
 ## 8. 40 ms 연속 정책 제어
 
@@ -102,6 +99,6 @@ Dry-run에서 현재 자세가 준비 자세와 다르면 경로만 표시한다
   --bundle policies/sensor36_v11g_sac --prepare --duration 30 --execute
 ```
 
-통합 실행은 준비 단계에서 토크를 켜고, 실측·적용 목표와 카메라가 준비되면 토크를 유지한 채 SAC로 넘어간다. 준비 또는 센서 확인에 실패하거나 Ctrl+C로 중단하면 토크를 끈다. 정책 시간은 첫 SAC Action부터 계산한다.
+통합 실행은 준비 단계에서 토크를 켜고, 실측·적용 목표와 카메라가 준비되면 토크를 유지한 채 SAC로 넘어간다. 준비 또는 센서 확인에 실패하거나 Ctrl+C로 중단하면 남은 목표를 취소하고 자세 유지를 요청한다. 정책 시간은 첫 SAC Action부터 계산한다.
 
-직접 Action은 `--bundle` 대신 `--actions <actions.json>`을 사용한다. 배열 순서는 XYZ, Wrist Roll, Wrist Flex, 그리퍼이며 그리퍼 Action의 `+1`은 열기, `-1`은 닫기다. 정책과 직접 입력은 실측 TCP와 직전 적용 관절을 사용하는 같은 IK를 거친다. Jetson은 수신 목표마다 최대 40 ms에 해당하는 Week9 관절 속도 제한을 적용한다. 로그의 `requested_tcp_xyz_m`, `goal_tcp_xyz_m`, `tcp_xyz_m`은 요청, 보간 전 IK 관절 목표의 TCP, 실측 FK다. `policy_cube_xy_m`과 `policy_cube_yaw_rad`는 Sensor36에 저장된 검출값이며 yaw는 사각형 대칭으로 π/2 주기다. `policy_cube_yaw_sin_cos`에 정책에 전달된 yaw의 두 성분을 기록한다.
+직접 Action은 `--bundle` 대신 `--actions <actions.json>`을 사용한다. 배열 순서는 XYZ, Wrist Roll, Wrist Flex, 그리퍼이며 그리퍼 Action의 `+1`은 열기, `-1`은 닫기다. 정책과 직접 입력은 실측 TCP와 직전 적용 관절을 사용하는 같은 IK를 거친다. Jetson은 고정 40 ms 타이머에서 최신 목표에 Week9 관절별 속도 제한을 한 번 적용한다. 로그의 `requested_tcp_xyz_m`, `goal_tcp_xyz_m`, `tcp_xyz_m`은 요청, 보간 전 IK 관절 목표의 TCP, 실측 FK다. `policy_cube_xy_m`과 `policy_cube_yaw_rad`는 Sensor36에 저장된 검출값이며 yaw는 사각형 대칭으로 π/2 주기다. `policy_cube_yaw_sin_cos`에 정책에 전달된 yaw의 두 성분을 기록한다.

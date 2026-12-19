@@ -6,11 +6,11 @@ SAC 아카이브 식별자는 `pick-place-obs33-action6-v1`이다. 정책 로딩
 
 Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targets`, `/pickplace/cube`를 받아 40 ms마다 추론한다. TCP는 같은 관절 샘플에서 FK로 계산한다. 선택 출력 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 진단 메시지다. 실행과 기록 재생은 [정책 연동 문서](POLICY_INTEGRATION.md#ros-2-후보-출력과-기록-재생)를 따른다.
 
-준비 자세와 SAC 실행 PC는 Week9의 `/joint_targets`에 `sensor_msgs/msg/JointState`로 관절 이름과 절대 각도(rad)를 보낸다. 토크는 `/robot/set_torque`(`std_srvs/srv/SetBool`)로 제어한다. Jetson의 `arm_io_feedback`은 Week9 보간과 속도 제한을 사용한다.
+준비 자세와 SAC 실행 PC는 Week9의 `/joint_targets`에 `sensor_msgs/msg/JointState`로 관절 이름과 절대 각도(rad)를 보낸다. 토크를 켜거나 명시적으로 해제할 때는 `/robot/set_torque`(`std_srvs/srv/SetBool`)를 사용한다. `/robot/hold`(`std_srvs/srv/Trigger`)는 남은 이동을 취소하고 마지막 전송 목표의 유지 상태를 확인한다.
 
-준비 경로의 고정 중간 자세 또는 공식 Ready 자세에는 `header.frame_id=ready_pose`를 지정한다. Jetson은 첫 일반 목표를 받기 전까지 이 표시와 두 고정 관절값 중 하나가 모두 일치할 때 Week9 보간으로 이동한다. 이때도 관절 한계와 집게 끝 간섭을 검사한다. `header.frame_id=policy_stream`인 완전한 관절 목표는 40 ms 정책 스트림으로 받아, 기존 관절 속도 상한과 SAC TCP 작업공간을 적용한다. 작업공간 검사는 토크 해제까지 유지한다.
+준비 경로에는 `header.frame_id=ready_pose`를 지정하고 Week9 타이머를 사용한다. `header.frame_id=policy_stream`이면 40 ms 타이머마다 최신 목표에 Week9 관절별 속도 제한을 한 번 적용한다. PC와 Jetson은 Week9 기반 모델의 작업판 상면을 공유한다. `source_code/pick_place_config.yaml`의 `robot.worktable_z_mm`에 숫자가 있으면 양쪽에서 그 값을 사용한다. 실측 자세와 전송 후보의 턱 최저점을 같은 `base_link` 작업판 평면에 대조하며, 정책 TCP 작업공간은 별도로 적용한다.
 
-`/robot/applied_joint_targets`는 실제로 서보에 쓴 각도다. 빈 `position`은 토크 해제 또는 쓰기 실패를 의미한다. 정책의 이전 목표 관측에는 이 피드백을 사용한다. Jetson은 마지막 유효 목표나 서보 피드백이 0.5초 동안 끊기면 토크를 끈다. PC와 Jetson은 각자 로컬 경과 시간으로 데이터 최신성을 판단한다.
+`/robot/applied_joint_targets`는 서보에 전송한 각도다. 빈 `position`은 적용 목표를 정책에 사용할 수 없음을 나타낸다. 유효 목표나 서보 피드백이 0.5초 끊기거나 구동이 차단되면 Jetson이 남은 이동을 취소하고 새 목표를 받지 않는다. PC는 종료 시 `/robot/hold`를 호출하고 최초 Jetson 정지 사유를 `stop_reason`에, 서보 목표·토크 확인 결과를 `hold_confirmed`에 기록한다. 토크 해제는 팔이 지지된 상태에서 C가 요청한다.
 
 A의 학습 실험도 같은 배열 계약을 사용한다. 동봉된 기존 Dry-run 아카이브와 기본 환경은 기존 제어 프로필을 사용한다. 새 실험 아카이브는 함께 저장된 `policy_control.yaml`과 `run.json`의 실제 유효 증분·주기·지연을 사용한다. 새 아카이브의 Dry-run 및 평가는 설정 해시를 대조한다. C의 실측 주기와 지연은 아직 입력되지 않았다. [실험용 설정과 검증](RL_TRAINING.md)
 

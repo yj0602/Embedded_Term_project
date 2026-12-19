@@ -17,7 +17,7 @@ from pick_place_sac.arm_io_feedback import (
 from pick_place_sac.real_robot_ik import tcp_pose
 from pick_place_sac.record_robot_feedback import APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC
 from pick_place_sac.robot_action_diagnostic import (
-    Feedback, READY_RAD, READY_TOL_RAD, ready_path, ready_path_checker, run_ready,
+    Feedback, READY_RAD, READY_TOL_RAD, ready_path, ready_path_checker, run_ready, run_targets,
 )
 from pick_place_sac.ros_policy_candidate import run_stream
 
@@ -81,14 +81,21 @@ class ServoBus(AppliedTargetBus):
     def verify_torque_off(self):
         assert not self.enabled
 
+    def verify_hold(self, _positions):
+        assert self.enabled
+
 
 class LocalWeek9:
     def __init__(self, testcase, start=None):
         root = Path(__file__).resolve().parents[2] / "reference_labs/week09/source_code"
+        code, config_path = root, root / "joints.yaml"
         if not root.is_dir():
-            testcase.skipTest("Week9 reference checkout unavailable")
-        hardware = runpy.run_path(str(root / "hardware_interface.py"))
-        config = hardware["load_joint_config"](str(root / "joints.yaml"))
+            package = Path.home() / "week9/week09_mujoco_ros"
+            code, config_path = package / "week09_mujoco_ros", package / "config/joints.yaml"
+            if not code.is_dir():
+                testcase.skipTest("Week9 reference checkout unavailable")
+        hardware = runpy.run_path(str(code / "hardware_interface.py"))
+        config = hardware["load_joint_config"](str(config_path))
         codec = hardware["FeetechBus"].__new__(hardware["FeetechBus"])
         codec.config = config
         self.bus = ServoBus(codec, READY_RAD + [.02, .05, -.05, .02, 0., 0.] if start is None else start)
@@ -108,12 +115,11 @@ class LocalWeek9:
         for context in (patch.dict(sys.modules, modules), patch("pick_place_sac.arm_io_feedback.time", self.clock)):
             context.start()
             testcase.addCleanup(context.stop)
-        course = runpy.run_path(str(root / "arm_io.py"), run_name="week09_fixture.arm_io")["ArmIoNode"]
+        course = runpy.run_path(str(code / "arm_io.py"), run_name="week09_fixture.arm_io")["ArmIoNode"]
         course._control_step.__globals__["time"] = self.clock
 
         class Driver(ArmWatchdogMixin, course):
-            _write_speed = course._control_step.__globals__["WRITE_SPEED"]
-            _write_acceleration = course._control_step.__globals__["WRITE_ACCELERATION"]
+            pass
 
         table = WorktableClearance(-100.)
         self.driver = Driver(self.bus, config, workspace=self.control["tcp_workspace_m"], worktable=table)
@@ -134,6 +140,10 @@ class LocalWeek9:
             raise RuntimeError(result.message)
         return result.message
 
+    def hold(self):
+        result = self.driver._on_hold(None, SimpleNamespace())
+        return result.success, result.message
+
     def send_target(self, position, *, preparing=False, policy=False):
         self.commands.append(np.asarray(position))
         frame = READY_TARGET_FRAME if preparing else POLICY_TARGET_FRAME if policy else ""
@@ -150,7 +160,7 @@ class LocalWeek9:
                 self.next_read += self.read_period
             if self.clock.seconds == self.next_write:
                 self.driver._control_step()
-                self.next_write += self.write_period
+                self.next_write += 1. / self.driver._config.control_hz
         self.clock.seconds = end
 
     def read(self, topic):
@@ -169,8 +179,9 @@ class Week9ControlTests(unittest.TestCase):
         summary = run_ready(io, ready_path_checker(io.control), execute=True, clock=io.clock.monotonic)
         self.assertEqual(summary["status"], "settled", summary)
         self.assertLessEqual(summary["max_ready_error_rad"], READY_TOL_RAD)
-        self.assertTrue(summary["torque_off_confirmed"])
-        self.assertEqual(io.torque_requests, [True, False])
+        self.assertTrue(summary["hold_confirmed"])
+        self.assertTrue(io.bus.enabled)
+        self.assertEqual(io.torque_requests, [True])
         self.assertGreater(len(io.commands), 1)
         np.testing.assert_allclose(io.commands, np.broadcast_to(READY_RAD, (len(io.commands), 6)))
         raw = [first, *(q for q, _, _ in io.bus.writes)]
@@ -187,7 +198,7 @@ class Week9ControlTests(unittest.TestCase):
                             emit=rows.append, clock=io.clock.monotonic)
         self.assertEqual(result["reason"], "completed", result)
         self.assertGreater(result["commands_sent"], 20)
-        self.assertTrue(result["torque_off_confirmed"])
+        self.assertTrue(result["hold_confirmed"])
         self.assertGreater(abs(rows[0]["goal_rad"][4] - rows[0]["measured_rad"][4]), .04)
         self.assertEqual(len({tuple(row["measured_rad"]) for row in rows[:-1]}), 1)
         self.assertEqual(len(io.bus.writes), result["commands_sent"])
@@ -197,7 +208,7 @@ class Week9ControlTests(unittest.TestCase):
 
     def test_prepare_holds_torque_until_policy_ends(self):
         io = LocalWeek9(self, OUTSIDE_START)
-        io.driver._worktable = WorktableClearance()
+        io.driver._worktable = WorktableClearance(0.)
         rows, inference_times = [], []
 
         def action(joint, applied):
@@ -210,11 +221,11 @@ class Week9ControlTests(unittest.TestCase):
             return None if len(inference_times) <= 2 else [0., 0., 0., .1, 0., -.4]
 
         result = run_stream(io, io.control, action, execute=True, prepare=True, duration=.24,
-                            emit=rows.append, clock=io.clock.monotonic)
+                            worktable_z_mm=0., emit=rows.append, clock=io.clock.monotonic)
         self.assertEqual(result["reason"], "completed", result)
         self.assertTrue(result["policy_started"])
-        self.assertTrue(result["torque_off_confirmed"])
-        self.assertEqual(io.torque_requests, [True, False])
+        self.assertTrue(result["hold_confirmed"])
+        self.assertEqual(io.torque_requests, [True])
         self.assertLess(rows[0]["start_tcp_xyz_m"][0], io.driver._workspace[0, 0])
         self.assertGreater(rows[0]["goal_tcp_xyz_m"][0], io.driver._workspace[0, 0])
         phases = [row["phase"] for row in rows if "phase" in row]
@@ -231,20 +242,21 @@ class Week9ControlTests(unittest.TestCase):
                 io.send_target(first_goal, preparing=preparing)
                 io.send_target(READY_RAD, preparing=True)
                 io.spin(.04)
-                self.assertFalse(io.bus.enabled)
+                self.assertTrue(io.bus.enabled)
                 self.assertIsNone(io.bus.applied)
                 self.assertEqual(len(io.bus.writes), 0)
 
     def test_prepare_uses_fixed_waypoint_when_direct_path_hits_the_board(self):
         io = LocalWeek9(self, WAYPOINT_START)
-        io.driver._worktable = WorktableClearance()
+        io.driver._worktable = WorktableClearance(0.)
         self.assertLess(tcp_pose(io.bus.q)[0][0], io.driver._workspace[0, 0])
         rows = []
         result = run_stream(io, io.control, lambda *_: [.1, 0., .1, 0., 0., -.4],
-                            execute=True, prepare=True, duration=.16, emit=rows.append, clock=io.clock.monotonic)
+                            execute=True, prepare=True, worktable_z_mm=0., duration=.16,
+                            emit=rows.append, clock=io.clock.monotonic)
         self.assertEqual(result["reason"], "completed", result)
         self.assertTrue(result["policy_started"])
-        self.assertEqual(io.torque_requests, [True, False])
+        self.assertEqual(io.torque_requests, [True])
         np.testing.assert_array_equal(rows[0]["waypoint_rad"], READY_WAYPOINT_RAD)
         goals = {tuple(row["goal_rad"]) for row in rows if row.get("phase") == "prepare"}
         self.assertEqual(goals, {tuple(READY_RAD), tuple(READY_WAYPOINT_RAD)})
@@ -271,8 +283,8 @@ class Week9ControlTests(unittest.TestCase):
                                     emit=lambda _: None, clock=io.clock.monotonic)
                 self.assertEqual(result["reason"], reason, result)
                 self.assertFalse(result["policy_started"])
-                self.assertTrue(result["torque_off_confirmed"])
-                self.assertEqual(io.torque_requests, [True, False])
+                self.assertTrue(result["hold_confirmed"])
+                self.assertEqual(io.torque_requests, [True])
 
     def test_prepare_requires_clearance_and_stops_before_interfering_write(self):
         io = LocalWeek9(self)
@@ -295,7 +307,7 @@ class Week9ControlTests(unittest.TestCase):
         for _ in range(18):
             io.send_target(READY_RAD, preparing=True)
             io.spin(.04)
-        self.assertFalse(io.bus.enabled)
+        self.assertTrue(io.bus.enabled)
         self.assertIsNone(io.bus.applied)
         self.assertGreater(len(io.bus.writes), 0)
         np.testing.assert_allclose(io.commands[-1], READY_RAD)
@@ -307,7 +319,7 @@ class Week9ControlTests(unittest.TestCase):
         import mujoco
         from pick_place_sac.env import PickPlaceEnv
 
-        check = WorktableClearance()
+        check = WorktableClearance(0.)
         self.assertEqual(check.safe_z_m, 0.)
         with PickPlaceEnv() as env:
             model, data = env.model, env.data
@@ -336,7 +348,7 @@ class Week9ControlTests(unittest.TestCase):
             io.spin(.1)
             # An invalid position is rejected by Week9 and cannot extend its motion window.
             io.send_target([99., *READY_RAD[1:]])
-        self.assertFalse(io.bus.enabled)
+        self.assertTrue(io.bus.enabled)
         self.assertIsNone(io.bus.applied)
         writes = len(io.bus.writes)
         io.send_target(READY_RAD)
@@ -350,8 +362,69 @@ class Week9ControlTests(unittest.TestCase):
         for _ in range(20):
             io.send_target(READY_RAD)
             io.spin(.04)
-        self.assertFalse(io.bus.enabled)
+        self.assertTrue(io.bus.enabled)
         self.assertIsNone(io.bus.applied)
+
+    def test_policy_timer_uses_latest_goal_and_one_fixed_step(self):
+        io = LocalWeek9(self, READY_RAD)
+        io.set_torque(True)
+        prior = np.array(io.driver._commanded)
+        io.send_target(prior + .05, policy=True)
+        io.spin(.01)
+        io.send_target(prior + .08, policy=True)
+        self.assertFalse(io.bus.writes)
+        io.spin(.025)
+        self.assertEqual(len(io.bus.writes), 1)
+        expected = prior + .04 * np.array(list(io.driver._config.max_vel_rad_s.values()))
+        np.testing.assert_allclose(io.bus.writes[0][0], expected)
+        io.spin(.12)
+        self.assertEqual(len(io.bus.writes), 1)
+
+    def test_policy_tcp_can_recover_below_nominal_z_only_with_worktable_clearance(self):
+        q = READY_RAD + [0., .06, 0., 0., 0., 0.]
+        io = LocalWeek9(self, q)
+        self.assertLess(tcp_pose(io.bus.q)[0][2], .006)
+        io.driver._worktable = WorktableClearance(0.)
+        with self.assertRaisesRegex(RuntimeError, "fingertip_worktable_clearance"):
+            io.set_torque(True)
+        io.driver._worktable = WorktableClearance(-4.8495945)
+        result = run_stream(io, io.control, lambda *_: [0., 0., .1, 0., 0., 0.],
+                            execute=True, duration=.12, clock=io.clock.monotonic, emit=lambda _: None)
+        self.assertEqual(result["reason"], "completed", result)
+        self.assertTrue(result["hold_confirmed"])
+        self.assertTrue(io.bus.writes)
+
+    def test_pc_reports_driver_fault_and_hold_clears_queued_motion(self):
+        io = LocalWeek9(self, READY_RAD)
+
+        def goal(*_):
+            return ready, dict(phase="policy")
+
+        ready = READY_RAD.copy()
+        io.bus.bus.write_positions = Mock(side_effect=RuntimeError("serial write error"))
+        result = run_targets(io, goal, execute=True, clock=io.clock.monotonic, emit=lambda _: None)
+        self.assertEqual(result["reason"], "applied_joint_feedback_unavailable")
+        self.assertEqual(result["stop_reason"], "joint_write_failed: serial write error")
+        self.assertTrue(result["hold_confirmed"])
+        self.assertTrue(io.bus.enabled)
+        self.assertEqual(io.bus.bus.write_positions.call_count, 1)
+        self.assertEqual(io.torque_requests, [True])
+
+    def test_uncertain_hold_blocks_rearm_and_closes_serial_without_torque_off(self):
+        io = LocalWeek9(self)
+        io.set_torque(True)
+        io.bus.verify_hold = Mock(side_effect=RuntimeError("goal register unavailable"))
+        confirmed, reason = io.hold()
+        self.assertFalse(confirmed)
+        self.assertIn("hold unconfirmed", reason)
+        with self.assertRaisesRegex(RuntimeError, "hold unconfirmed"):
+            io.set_torque(True)
+        controller = SimpleNamespace(_connected=True, port_handler=SimpleNamespace(closePort=Mock()))
+        io.bus.bus._controller = controller
+        io.driver.stop()
+        controller.port_handler.closePort.assert_called_once_with()
+        self.assertFalse(controller._connected)
+        self.assertTrue(io.bus.enabled)
 
     def test_preflight_checks_joints_and_worktable(self):
         check = ready_path_checker(yaml.safe_load(DEFAULT_CONTROL.read_text(encoding="utf-8")))
@@ -360,7 +433,8 @@ class Week9ControlTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "worktable"):
             ready_path([-.16244, 1.37782, -.2562, -1.48756, 1.10822, 1.63139], check)
         self.assertIsNone(ready_path(OUTSIDE_START, check)["waypoint_rad"])
-        np.testing.assert_array_equal(ready_path(WAYPOINT_START, check)["waypoint_rad"], READY_WAYPOINT_RAD)
+        measured = ready_path_checker(yaml.safe_load(DEFAULT_CONTROL.read_text(encoding="utf-8")), 0.)
+        np.testing.assert_array_equal(ready_path(WAYPOINT_START, measured)["waypoint_rad"], READY_WAYPOINT_RAD)
 
     def test_emergency_service_clears_target_and_verifies_torque_off(self):
         io = LocalWeek9(self)

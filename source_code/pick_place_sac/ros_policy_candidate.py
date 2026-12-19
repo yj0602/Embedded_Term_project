@@ -14,7 +14,7 @@ import yaml
 from perception.policy_adapter import record_to_cube_detection
 
 from .action_mapping import validate_action
-from .arm_io_feedback import DEFAULT_CONTROL
+from .arm_io_feedback import DEFAULT_CONTROL, load_worktable_z_mm
 from .observation import CubeDetection
 from .policy_adapter import PolicyRobotDryRun
 from .real_robot_feedback import FeedbackFrame, MAX_CLOCK_LEAD_NS, NS_PER_SECOND, positive_ns, read_jsonl, vector
@@ -272,11 +272,11 @@ def print_record(result):
 
 
 def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL_S, limits=None,
-               prepare=False, emit=print_record, clock=time.monotonic):
+               prepare=False, worktable_z_mm=None, emit=print_record, clock=time.monotonic):
     """Map direct and SAC Actions to the same Week9 JointState targets."""
     if limits is None:
         limits = np.asarray([control["joint_limits_rad"][name] for name in JOINT_NAMES]).T
-    check = ready_path_checker(control) if prepare else None
+    check = ready_path_checker(control, worktable_z_mm) if prepare else None
     move = prepare_deadline = ready_at = policy_started_at = None
 
     def next_goal(joint, applied):
@@ -315,7 +315,7 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
             return None
         xyz, _ = tcp_pose(measured)
         preview = preview_target(action, xyz, prior, limits, control, PERIOD_S,
-                                 driver_rate_limit=False, hold_on_ik_rejection=True)
+                                 driver_rate_limit=False, hold_on_ik_rejection=True, check_min_z=False)
         goal = preview.targets_rad
         if goal is None:
             raise ValueError(preview.reason)
@@ -337,6 +337,7 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
 def stream(args):
     if args.prepare and args.bundle is None:
         raise ValueError("--prepare requires --bundle")
+    worktable_z_mm = load_worktable_z_mm() if args.prepare or args.execute else None
     import rclpy
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from rclpy.signals import SignalHandlerOptions
@@ -403,9 +404,9 @@ def stream(args):
             print_record(row)
 
         result = run_stream(io, control, next_action, execute=args.execute, duration=args.duration, limits=limits,
-                            prepare=args.prepare, emit=emit)
+                            prepare=args.prepare, worktable_z_mm=worktable_z_mm, emit=emit)
         return 0 if result["reason"] == "completed" and (
-            not args.execute or (result["torque_off_confirmed"] and result.get("policy_started", True))) else 2
+            not args.execute or (result["hold_confirmed"] and result.get("policy_started", True))) else 2
     finally:
         if node is not None:
             node.destroy_node()
@@ -514,7 +515,7 @@ def main():
                 print_record(row)
                 candidates += row["status"] == "candidate"
         return 0 if candidates else 2
-    except (OSError, ValueError, TypeError, KeyError, ImportError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, ImportError, yaml.YAMLError) as exc:
         parser.error(str(exc))
 
 

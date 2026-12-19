@@ -108,9 +108,16 @@ class TargetPreview:
     reason: str
 
 
+def tcp_in_workspace(xyz, workspace, *, check_min_z=True):
+    """Check TCP bounds, with the lower Z check delegable to the measured worktable."""
+    lower, upper = workspace.T
+    axes = slice(None) if check_min_z else slice(2)
+    return np.all(xyz[axes] >= lower[axes]) and np.all(xyz <= upper)
+
+
 def preview_target(action, measured_xyz, previous_target, limits, config, period_s, *,
                    uniform_rate_limit=False, measured_joints=None, driver_rate_limit=True,
-                   hold_on_ik_rejection=False):
+                   hold_on_ik_rejection=False, check_min_z=True):
     """Apply the 6D mapping. An online Week9 controller applies its own speed limit."""
     action = validate_action(action, 6)
     measured_xyz = np.asarray(measured_xyz, dtype=float)
@@ -120,10 +127,9 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
         raise ValueError("Expected finite TCP and previous target vectors of lengths 3 and 6")
     low, high = limits
     workspace = np.asarray(config["tcp_workspace_m"], dtype=float)
-    workspace_low, workspace_high = workspace.T
     xyz_step, joint_step = action_steps(config, period_s)
     requested = measured_xyz + action[:3] * xyz_step
-    if np.any(measured_xyz < workspace_low) or np.any(measured_xyz > workspace_high):
+    if not tcp_in_workspace(measured_xyz, workspace, check_min_z=check_min_z):
         return TargetPreview(None, requested, None, None, 0., "tcp_outside_workspace")
     if np.any(previous_target < low) or np.any(previous_target > high):
         return TargetPreview(None, requested, None, None, 0., "previous_target_outside_joint_limits")
@@ -188,7 +194,7 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
         return TargetPreview(None, requested, None, residual, 0., reason)
     targets = limit_targets(command.targets_rad)
     solved = tcp_kinematics(targets)[0]
-    if np.any(solved < workspace_low) or np.any(solved > workspace_high):
+    if not tcp_in_workspace(solved, workspace, check_min_z=check_min_z):
         return TargetPreview(None, requested, None, residual, command.motion_scale, "solved_tcp_outside_workspace")
     reason = "limited" if np.any(targets != command.targets_rad) else command.reason
     return TargetPreview(targets, requested, solved, residual, command.motion_scale, reason)

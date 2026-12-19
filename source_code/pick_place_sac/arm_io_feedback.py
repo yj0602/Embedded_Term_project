@@ -12,7 +12,7 @@ from xml.etree import ElementTree
 import numpy as np
 import yaml
 
-from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, FIXED_TRANSFORMS, policy_interpolation, tcp_pose, transform_xyz_rpy
+from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, FIXED_TRANSFORMS, tcp_in_workspace, tcp_pose, transform_xyz_rpy
 from .record_robot_feedback import JOINT_NAMES
 
 
@@ -20,6 +20,7 @@ APPLIED_TARGET_TOPIC = "/robot/applied_joint_targets"
 WRIST_READBACK_SERVICE = "/robot/read_wrist_registers"
 TARGET_TOPIC = "/joint_targets"
 TORQUE_SERVICE = "/robot/set_torque"
+HOLD_SERVICE = "/robot/hold"
 READY_RAD = np.array([0., -.767, 1.515, 0., 0., .2])
 READY_WAYPOINT_RAD = np.array([0., -1.067, 1.215, 0., 0., .2])
 READY_TARGET_FRAME = "ready_pose"
@@ -27,15 +28,31 @@ POLICY_TARGET_FRAME = "policy_stream"
 POLICY_PERIOD_S = .04
 COMM_TIMEOUT_S = .5
 DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_v11g_sac/policy_control.yaml"
+TASK_CONFIG = Path(__file__).resolve().parents[1] / "pick_place_config.yaml"
 ROBOT_MODEL = Path(__file__).resolve().parents[1] / "models/robot.xml"
-# Week6 pose_range_limit.Z_LIMIT lower bound, applied to the jaw envelope here.
-DEFAULT_WORKTABLE_Z_MM = 0.
 
 # STS registers 40–66 cover torque, goal position, present position and moving.
 STS_TORQUE_ENABLE = 40
 STS_GOAL_POSITION = 42
 STS_PRESENT_POSITION = 56
 STS_MOVING = 66
+
+
+def load_worktable_z_mm(*, path=TASK_CONFIG):
+    with path.open(encoding="utf-8") as stream:
+        value = yaml.safe_load(stream)["robot"].get("worktable_z_mm")
+    if value is None:
+        # The bundled Week9-derived scene aligns baseframe with the world frame.
+        scene = ElementTree.parse(ROBOT_MODEL.with_name("physicai_arm.xml"))
+        floor = scene.find("./worldbody/geom[@name='floor'][@type='box']")
+        if floor is None or any(axis in floor.attrib for axis in ("quat", "euler", "axisangle", "xyaxes", "zaxis")):
+            raise ValueError("The worktable model must provide a horizontal floor box")
+        _, _, center_z = map(float, floor.attrib["pos"].split())
+        _, _, half_height = map(float, floor.attrib["size"].split())
+        value = (center_z + half_height) * 1000.
+    if type(value) not in (int, float) or not np.isfinite(value):
+        raise ValueError(f"robot.worktable_z_mm in {path} must be null or a finite height in mm")
+    return float(value)
 
 
 class AppliedTargetBus:
@@ -46,7 +63,7 @@ class AppliedTargetBus:
         self.names = tuple(names)
         self.report = None
         self.last_read_s = None
-        self.write_failed = False
+        self.write_error = None
         self.check_target = None
 
     def _emit(self, positions):
@@ -71,6 +88,18 @@ class AppliedTargetBus:
             value, result, error = packet.read1ByteTxRx(servo_id, STS_TORQUE_ENABLE)
             if result != 0 or error != 0 or value != 0:
                 raise RuntimeError(f"Could not confirm torque OFF for {name} (servo {servo_id})")
+
+    def verify_hold(self, positions):
+        packet = self.bus._controller.packet_handler
+        for name, angle in zip(self.names, positions, strict=True):
+            servo_id = self.bus.config.servo_id[name]
+            torque, result, error = packet.read1ByteTxRx(servo_id, STS_TORQUE_ENABLE)
+            if result != 0 or error != 0 or torque != 1:
+                raise RuntimeError(f"Could not confirm torque ON for {name}")
+            data, result, error = packet.readTxRx(servo_id, STS_GOAL_POSITION, 2)
+            if (result != 0 or error != 0 or len(data) != 2
+                    or int.from_bytes(bytes(data), 'little') != self.bus.rad_to_tick(name, angle)):
+                raise RuntimeError(f"Could not confirm held target for {name}")
 
     def read_wrist_registers(self):
         servo_id = self.bus.config.servo_id["wrist_roll"]
@@ -104,11 +133,11 @@ class AppliedTargetBus:
             if self.check_target is not None:
                 self.check_target(positions, sent)
             self.bus.write_positions(positions, speed, acceleration)
-        except Exception:
-            self.write_failed = True
+        except Exception as exc:
+            self.write_error = exc
             self._emit(None)
             raise
-        self.write_failed = False
+        self.write_error = None
         self._emit(sent)
 
     def enable_torque_at_current_pose(self, speed, acceleration):
@@ -118,7 +147,7 @@ class AppliedTargetBus:
             self._emit(None)
             raise
         self._emit(self._sent_positions(positions))
-        self.write_failed = False
+        self.write_error = None
         return positions
 
     def disable_torque(self):
@@ -128,7 +157,12 @@ class AppliedTargetBus:
             self._emit(None)
 
     def close(self):
-        self.bus.close()
+        # SDK disconnect() and its destructor disable torque. Close only the serial port.
+        controller = self.bus._controller
+        if controller is not None:
+            controller._connected = False
+            controller.port_handler.closePort()
+            self.bus._controller = None
 
 
 def _model_pose(node):
@@ -174,7 +208,7 @@ class WorktableInterference(ValueError):
 class WorktableClearance:
     """Compare the Week9 jaw geometry against the configured safe Z plane."""
 
-    def __init__(self, safe_z_mm=DEFAULT_WORKTABLE_Z_MM):
+    def __init__(self, safe_z_mm):
         if not np.isfinite(safe_z_mm):
             raise ValueError("Worktable Z must be finite")
         self.safe_z_m = safe_z_mm / 1000.
@@ -191,6 +225,8 @@ class WorktableClearance:
         return wrist_z + min(fixed_z, moving_z)
 
     def check(self, joints, xyz, orientation):
+        if xyz[2] <= self.safe_z_m:
+            raise WorktableInterference("tcp_worktable_clearance")
         clearance = self.lowest_z(joints, xyz, orientation) - self.safe_z_m
         if not np.isfinite(clearance) or clearance <= 0.:
             raise WorktableInterference(f"fingertip_worktable_clearance: {clearance * 1000:.2f} mm to safe plane")
@@ -202,22 +238,25 @@ class ArmWatchdogMixin:
     def __init__(self, bus, config, *, workspace, worktable=None):
         from rclpy.clock import Clock, ClockType
 
+        # Week9 sends OFF during startup. Only enter its initializer if the arm is already off.
+        bus.verify_torque_off()
         super().__init__(bus, config)
         self._workspace = np.asarray(workspace, dtype=float)
         self._worktable = worktable
         self._last_target_at = None
         self._enforce_workspace = False
         self._policy_stream = False
-        self._policy_speeds = np.asarray([config.max_vel_rad_s[name] for name in config.joint_names])
+        self._ready_hz = config.control_hz
+        self._stop_reason = None
+        self._hold_uncertain = False
         self._bus.check_target = self._check_target
-        self._bus.verify_torque_off()
         self.destroy_timer(self._control_timer)
         clock = Clock(clock_type=ClockType.STEADY_TIME)
         self._control_timer = self.create_timer(1. / config.control_hz, self._control_step, clock=clock)
 
     def _check_target(self, _raw, sent):
         xyz, orientation = tcp_pose(sent)
-        if self._enforce_workspace and np.any((xyz < self._workspace[:, 0]) | (xyz > self._workspace[:, 1])):
+        if self._enforce_workspace and not tcp_in_workspace(xyz, self._workspace, check_min_z=False):
             raise ValueError("tcp_outside_workspace")
         for name, angle in zip(self._config.joint_names, sent, strict=True):
             low, high = self._config.limit_rad[name]
@@ -233,12 +272,26 @@ class ArmWatchdogMixin:
     def _stale(stamp, now):
         return stamp is None or now - stamp >= COMM_TIMEOUT_S
 
+    def _watchdog_reason(self, now):
+        if self._stale(self._last_target_at, now):
+            return "joint_target_timeout"
+        if self._stale(self._bus.last_read_s, now):
+            return "joint_feedback_timeout"
+        return None
+
+    def _set_policy_stream(self, policy):
+        if policy != self._policy_stream:
+            hz = 1. / POLICY_PERIOD_S if policy else self._ready_hz
+            self._config = replace(self._config, control_hz=hz)
+            self._control_timer.timer_period_ns = round(1e9 / hz)
+            self._policy_stream = policy
+
     def _on_target(self, message):
-        if not self._torque_enabled:
+        if not self._torque_enabled or self._stop_reason is not None:
             return
         now = time.monotonic()
-        if self._stale(self._last_target_at, now) or self._stale(self._bus.last_read_s, now):
-            self._stop_motion("communication_lost")
+        if reason := self._watchdog_reason(now):
+            self._freeze_motion(reason)
             return
         frame = message.header.frame_id
         if frame == POLICY_TARGET_FRAME and tuple(message.name) != JOINT_NAMES:
@@ -253,81 +306,104 @@ class ArmWatchdogMixin:
                 frame == READY_TARGET_FRAME and tuple(message.name) == JOINT_NAMES
                 and any(np.array_equal(message.position, goal) for goal in (READY_RAD, READY_WAYPOINT_RAD))
             )
-            self._policy_stream = frame == POLICY_TARGET_FRAME
-            if self._policy_stream:
-                self._write_policy_target(now)
+            self._set_policy_stream(frame == POLICY_TARGET_FRAME)
         else:
             self._moving_to_target = was_moving
 
-    def _write_policy_target(self, now):
-        # Apply one bounded setpoint per received policy Action. Cap elapsed time
-        # at one policy period so delayed packets cannot cause catch-up jumps.
-        dt = min(POLICY_PERIOD_S, max(0., now - self._last_write_time))
-        prior = np.asarray(self._commanded)
-        goal = np.asarray([self._targets[name] for name in JOINT_NAMES])
-        command = policy_interpolation(prior, goal, self._policy_speeds * dt)
-        try:
-            self._bus.write_positions(command.tolist(), self._write_speed, self._write_acceleration)
-        except Exception as exc:
-            self._stop_motion(f"joint_write_failed: {exc}")
-            return
-        self._commanded = command.tolist()
-        self._last_write_time = now
-
-    def _stop_motion(self, reason):
-        self._torque_enabled = self._moving_to_target = False
-        self._commanded = self._last_target_at = None
+    def _freeze_motion(self, reason):
+        self._moving_to_target = False
         self._targets.clear()
+        if self._stop_reason is None:
+            self._stop_reason = reason
+            self._bus._emit(None)
+            self.get_logger().warning(reason)
+
+    def _on_hold(self, _request, response):
+        self._freeze_motion("holding")
+        response.message = self._stop_reason
         try:
-            self._bus.disable_torque()
-            self._bus.verify_torque_off()
+            if not self._torque_enabled or self._commanded is None:
+                raise RuntimeError("no energized target")
+            self._bus.verify_hold(self._commanded)
         except Exception as exc:
-            message = f"{reason}: torque off unconfirmed: {exc}"
-            self.get_logger().error(message)
-            return False, message
-        self.get_logger().warning(reason)
-        return True, reason
+            self._hold_uncertain = self._hold_uncertain or self._torque_enabled
+            response.success = False
+            response.message += f": hold unconfirmed: {exc}"
+        else:
+            self._hold_uncertain = False
+            response.success = True
+        return response
 
     def _on_set_torque(self, request, response):
         if not request.data:
-            response.success, response.message = self._stop_motion("manual_stop")
+            self._freeze_motion("manual_stop")
+            try:
+                self._bus.disable_torque()
+                self._bus.verify_torque_off()
+            except Exception as exc:
+                self._hold_uncertain = True
+                response.success, response.message = False, f"torque off unconfirmed: {exc}"
+            else:
+                self._torque_enabled = self._hold_uncertain = False
+                self._commanded = None
+                response.success, response.message = True, "manual_stop"
             return response
-        if self._torque_enabled:
+        if self._hold_uncertain:
+            response.success, response.message = False, f"{self._stop_reason}: hold unconfirmed"
+            return response
+        if self._torque_enabled and self._stop_reason is None:
             return super()._on_set_torque(request, response)
         if self._stale(self._bus.last_read_s, time.monotonic()):
             response.success, response.message = False, "joint_feedback_unavailable"
             return response
         # Week9 enables torque at the measured pose before receiving the first motion goal.
         self._enforce_workspace = False
-        self._policy_stream = False
         try:
-            self._check_target(self._measured, self._measured)
+            prior = self._commanded if self._torque_enabled else self._measured
+            self._check_target(prior, self._bus._sent_positions(prior))
         except ValueError as exc:
             response.success, response.message = False, str(exc)
             return response
-        response = super()._on_set_torque(request, response)
-        if response.success:
-            self._last_target_at = time.monotonic()
+        self._set_policy_stream(False)
+        if self._torque_enabled:
+            try:
+                self._bus.verify_hold(prior)
+            except Exception as exc:
+                self._hold_uncertain = True
+                response.success, response.message = False, f"{self._stop_reason}: hold unconfirmed: {exc}"
+                return response
+            self._bus.write_error = None
+            response.success, response.message = True, "resumed_from_hold"
+            self._bus._emit(self._bus._sent_positions(prior))
         else:
-            self._stop_motion("torque_enable_failed")
+            response = super()._on_set_torque(request, response)
+        if response.success:
+            self._stop_reason = None
+            self._last_target_at = time.monotonic()
+            self._targets = dict(zip(JOINT_NAMES, self._commanded, strict=True))
+        else:
+            self._stop_reason = None
+            self._hold_uncertain = True
+            self._freeze_motion(response.message)
         return response
 
     def _control_step(self):
-        if not self._torque_enabled:
+        if not self._torque_enabled or self._stop_reason is not None:
             return
-        now = time.monotonic()
-        if self._stale(self._last_target_at, now):
-            self._stop_motion("joint_target_timeout")
-        elif self._stale(self._bus.last_read_s, now):
-            self._stop_motion("joint_feedback_timeout")
-        elif not self._policy_stream:
+        if reason := self._watchdog_reason(time.monotonic()):
+            self._freeze_motion(reason)
+        elif not self._policy_stream or self._moving_to_target:
             super()._control_step()
-            if self._bus.write_failed:
-                self._stop_motion("joint_write_failed")
+            if self._bus.write_error is not None:
+                self._hold_uncertain = True
+                self._freeze_motion(f"joint_write_failed: {self._bus.write_error}")
+            elif self._policy_stream:
+                # The trained controller applies one fixed step per Action.
+                self._moving_to_target = False
 
     def stop(self):
         try:
-            self._stop_motion("shutdown")
+            self._freeze_motion("shutdown")
         finally:
             self._bus.close()
 
@@ -336,13 +412,12 @@ def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control", type=Path, default=DEFAULT_CONTROL,
                         help="Policy control YAML for the TCP workspace")
-    parser.add_argument("--worktable-z-mm", type=float, metavar="Z_MM", default=DEFAULT_WORKTABLE_Z_MM,
-                        help="Override the jaw safety plane in base_link mm (Week6 default: 0 mm).")
     options, ros_args = parser.parse_known_args(args)
     workspace = yaml.safe_load(options.control.read_text(encoding="utf-8"))["tcp_workspace_m"]
     try:
-        worktable = WorktableClearance(options.worktable_z_mm)
-    except (OSError, ValueError, AttributeError, ElementTree.ParseError) as exc:
+        worktable_z_mm = load_worktable_z_mm()
+        worktable = WorktableClearance(worktable_z_mm)
+    except (OSError, ValueError, AttributeError, KeyError, yaml.YAMLError, ElementTree.ParseError) as exc:
         parser.error(f"Cannot configure worktable check: {exc}")
 
     import rclpy
@@ -350,11 +425,11 @@ def main(args=None):
     from rclpy.executors import ExternalShutdownException
     from sensor_msgs.msg import JointState
     from std_srvs.srv import Trigger
-    from week09_mujoco_ros.arm_io import ArmIoNode, WRITE_ACCELERATION, WRITE_SPEED
+    from week09_mujoco_ros.arm_io import ArmIoNode
     from week09_mujoco_ros.hardware_interface import FeetechBus, load_joint_config
 
     class ArmIo(ArmWatchdogMixin, ArmIoNode):
-        _write_speed, _write_acceleration = WRITE_SPEED, WRITE_ACCELERATION
+        pass
 
     rclpy.init(args=ros_args)
     bus = node = None
@@ -369,7 +444,7 @@ def main(args=None):
         })
         bus = AppliedTargetBus(FeetechBus(config), config.joint_names)
         node = ArmIo(bus, config, workspace=workspace, worktable=worktable)
-        node.get_logger().info(f"Jaw safety plane: {options.worktable_z_mm:g} mm in base_link")
+        node.get_logger().info(f"Jaw safety plane: {worktable_z_mm:g} mm in base_link")
         publisher = node.create_publisher(JointState, APPLIED_TARGET_TOPIC, 10)
 
         def publish(positions):
@@ -399,6 +474,7 @@ def main(args=None):
 
         # ArmIoNode and this service share the same single-threaded executor and bus.
         node.create_service(Trigger, WRIST_READBACK_SERVICE, read_wrist)
+        node.create_service(Trigger, HOLD_SERVICE, node._on_hold)
         bus.report = publish
         publish(None)
         node.get_logger().info(f"Publishing transmitted targets on {APPLIED_TARGET_TOPIC}")
@@ -412,10 +488,7 @@ def main(args=None):
             if node is not None:
                 node.stop()
             elif bus is not None:
-                try:
-                    bus.disable_torque()
-                finally:
-                    bus.close()
+                bus.close()
         finally:
             if node is not None:
                 node.destroy_node()
