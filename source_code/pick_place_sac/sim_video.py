@@ -14,8 +14,10 @@ Run from source_code:
 Official Seeds 0-9 need --official (final evaluation only).
 --servo adds the measured real-robot servo response (real_servo.py: joint response lag, deadband, lift sag;
 "0.04:6:0:1.3:1" is the fit to C's 12/19 log). It is a fixed condition without randomness, so a Seed always gives
-the same trial; the default "0:0:0" leaves the env as trained. The condition is shown on every card and saved in
-the .json.
+the same trial; without --official the default "0:0:0" leaves the env as trained. The condition is shown on every
+card and saved in the .json.
+Official condition (team decision 12/19): --official always uses the real servo model OFFICIAL_SERVO
+(= real_servo.LOG_FIT, C's 12/19 measurement with servo P 32); another --servo is refused.
 """
 
 import argparse
@@ -28,12 +30,22 @@ import tempfile
 
 import numpy as np
 
-from .real_servo import attach as attach_servo, parse_condition
+from .real_servo import LOG_FIT, attach as attach_servo, parse_condition
 from .sensor36 import CONTRACT, make_env
 
 WIDTH, HEIGHT, BAR = 1280, 544, 64   # two 640x480 views under a 64-pixel header bar
+OFFICIAL_SERVO = LOG_FIT   # the official simulation condition, fixed by the team on 12/19
 FLAG_NAMES = (("steady_grasp", "grasp"), ("lifted", "lift"), ("carried", "carry"), ("placed", "place"),
               ("released", "release"), ("is_success", "hold 2 s"))
+
+
+def servo_condition(official, requested=None):
+    """The servo condition to record: the fixed OFFICIAL_SERVO for official videos, else as requested (default none)."""
+    if official:
+        if requested not in (None, OFFICIAL_SERVO):
+            raise ValueError(f"--official uses the fixed servo condition {OFFICIAL_SERVO}")
+        return OFFICIAL_SERVO
+    return "0:0:0" if requested is None else requested
 
 
 def parse_seeds(text):
@@ -186,15 +198,17 @@ def main():
     parser.add_argument("--seeds", default="36000-36009", help="first-last or a comma list")
     parser.add_argument("--official", action="store_true", help="allow official Seeds 0-9 (final evaluation only)")
     parser.add_argument("--title", help="policy name shown in the video (default: the policy folder name)")
-    parser.add_argument("--servo", default="0:0:0",
+    parser.add_argument("--servo",
                         help="real servo condition lag_s:deadband_ticks:sag_rad[:response[:gravity_sag]] "
-                             "(0.04:6:0:1.3:1 = fitted to the real robot; default 0:0:0 = none)")
+                             f"(default: {OFFICIAL_SERVO}, fitted to the real robot, with --official; 0:0:0 = none "
+                             "otherwise)")
     parser.add_argument("--out", type=Path, required=True, help="output .mp4; .json and .csv are written beside it")
     args = parser.parse_args()
     seeds = parse_seeds(args.seeds)
     if any(seed < 10 for seed in seeds) and not args.official:
         parser.error("Official Seeds 0-9 need --official (final evaluation only)")
     try:
+        args.servo = servo_condition(args.official, args.servo)
         servo = parse_condition(args.servo)
     except ValueError as error:
         parser.error(str(error))

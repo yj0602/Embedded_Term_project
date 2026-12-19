@@ -15,7 +15,7 @@ B(Vision)와 C(실물 제어)가 A의 최종 후보 정책을 호출할 때 맞�
 | [`source_code/policies/sensor36_final`](source_code/policies/sensor36_final) | 이전 후보 (12/5). BC + BC 정규화 SAC 10,000전이 (SHA-256 `e91fa58e…`). 중앙 1/3 | 24/17/6/5/3/3/**3** (36030–36059: **2**) |
 | [`source_code/policies/sensor36_bc4000`](source_code/policies/sensor36_bc4000) | 비교 기준. BC만 (SHA-256 `34ec2c7d…`) | 24/14/7/3/2/2/**2** |
 
-모든 묶음은 입출력 계약과 `calibration.json`이 같다. `policy_control.yaml`은 `sensor36_servo_sac`·`sensor36_servo2_sac`만 `xyz_reference: command` 한 줄이 다르고 나머지는 같다(`sensor36_wide_sac`은 신경망만 커졌고 추론 p95 약 1 ms). 두 servo 묶음은 `source_code/policies/.gitattributes`로 줄바꿈 변환을 끈다: `run.json`의 `control_sha256`이 Git에 저장된 LF 파일의 해시라서, Windows에서 CRLF로 바뀌면 묶음 검사가 실패한다. 실물에서 바꿀 때는 폴더 경로만 바꾸면 된다.
+모든 묶음은 입출력 계약과 `calibration.json`이 같다. `policy_control.yaml`은 `sensor36_servo_sac`·`sensor36_servo2_sac`만 `xyz_reference: command` 한 줄이 다르고 나머지는 같다(`sensor36_wide_sac`은 신경망만 커졌고 추론 p95 약 1 ms). **공식 시뮬레이션 조건 (12/19 팀 결정):** 실측 서보 모델 `0.04:6:0:1.3:1`(C 12/19 측정, 서보 P 32)로 고정한다. `sim_video --official`이 자동으로 쓴다. 실물 서보 게인을 바꾸면 이 조건이 실물과 어긋나므로 바꾸지 않는다. 두 servo 묶음은 `source_code/policies/.gitattributes`로 줄바꿈 변환을 끈다: `run.json`의 `control_sha256`이 Git에 저장된 LF 파일의 해시라서, Windows에서 CRLF로 바뀌면 묶음 검사가 실패한다. 실물에서 바꿀 때는 폴더 경로만 바꾸면 된다.
 
 각 폴더에 `policy.zip`, `policy_control.yaml`(제어 설정), `run.json`(정책·설정 해시, 관절 범위, 작업공간, 40 ms 주기), `calibration.json`(시뮬레이션 보상용)이 있다. 실물 보정값이 달라지면 새 폴더를 만들고 기존 묶음은 고치지 않는다.
 

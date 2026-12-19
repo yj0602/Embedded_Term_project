@@ -5,6 +5,7 @@ import numpy as np
 
 from pick_place_sac.real_servo import LOG_FIT, attach, parse_condition
 from pick_place_sac.sensor36 import make_env
+from pick_place_sac.sim_video import OFFICIAL_SERVO, servo_condition
 
 POLICY = Path(__file__).resolve().parents[1] / "policies" / "sensor36_servo2_sac"
 
@@ -18,6 +19,18 @@ class RealServoConditionTest(unittest.TestCase):
         for bad in ("0:0", "0:6.5:0", "-0.04:6:0", "0:0:0:1:1:1"):
             with self.assertRaises(ValueError):
                 parse_condition(bad)
+
+
+class OfficialVideoConditionTest(unittest.TestCase):
+    def test_official_condition_is_fixed(self):
+        self.assertEqual(OFFICIAL_SERVO, "0.04:6:0:1.3:1")
+        self.assertEqual(servo_condition(True), OFFICIAL_SERVO)
+        self.assertEqual(servo_condition(True, OFFICIAL_SERVO), OFFICIAL_SERVO)
+        for other in ("0:0:0", "0.08:7:0:1.8:1.5"):
+            with self.assertRaises(ValueError):
+                servo_condition(True, other)
+        self.assertEqual(servo_condition(False), "0:0:0")
+        self.assertEqual(servo_condition(False, "0.08:7:0:1.8:1.5"), "0.08:7:0:1.8:1.5")
 
 
 class RealServoEnvTest(unittest.TestCase):
