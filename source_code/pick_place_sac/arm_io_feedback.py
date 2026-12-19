@@ -26,6 +26,7 @@ READY_WAYPOINT_RAD = np.array([0., -1.067, 1.215, 0., 0., .2])
 READY_TARGET_FRAME = "ready_pose"
 POLICY_TARGET_FRAME = "policy_stream"
 POLICY_PERIOD_S = .04
+READY_SPEED_SCALE = 2.  # Moves before the policy starts. One factor for every joint keeps the checked path.
 COMM_TIMEOUT_S = .5
 DEFAULT_CONTROL = Path(__file__).resolve().parents[1] / "policies/sensor36_v11g_sac/policy_control.yaml"
 TASK_CONFIG = Path(__file__).resolve().parents[1] / "pick_place_config.yaml"
@@ -264,6 +265,9 @@ class ArmWatchdogMixin:
         self._enforce_workspace = False
         self._policy_stream = False
         self._ready_hz = config.control_hz
+        self._policy_vel = config.max_vel_rad_s
+        self._ready_vel = {name: READY_SPEED_SCALE * speed for name, speed in config.max_vel_rad_s.items()}
+        self._config = replace(self._config, max_vel_rad_s=self._ready_vel)
         self._stop_reason = None
         self._hold_uncertain = False
         self._bus.check_target = self._check_target
@@ -300,7 +304,8 @@ class ArmWatchdogMixin:
     def _set_policy_stream(self, policy):
         if policy != self._policy_stream:
             hz = 1. / POLICY_PERIOD_S if policy else self._ready_hz
-            self._config = replace(self._config, control_hz=hz)
+            self._config = replace(self._config, control_hz=hz,
+                                   max_vel_rad_s=self._policy_vel if policy else self._ready_vel)
             self._control_timer.timer_period_ns = round(1e9 / hz)
             self._policy_stream = policy
 
