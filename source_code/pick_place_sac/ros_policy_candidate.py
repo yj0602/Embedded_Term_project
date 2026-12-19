@@ -18,7 +18,7 @@ from .arm_io_feedback import DEFAULT_CONTROL, load_worktable_z_mm
 from .observation import CubeDetection
 from .policy_adapter import PolicyRobotDryRun
 from .real_robot_feedback import FeedbackFrame, MAX_CLOCK_LEAD_NS, NS_PER_SECOND, positive_ns, read_jsonl, vector
-from .real_robot_ik import preview_target, tcp_pose
+from .real_robot_ik import DRIVER_SPEED_LIMITS_RAD_S, preview_target, tcp_pose
 from .record_robot_feedback import (
     APPLIED_TARGET_TOPIC, JOINT_NAMES, JOINT_TOPIC, MAX_TARGET_AGE_NS, joint_message_record, ordered_values,
 )
@@ -30,6 +30,9 @@ from .robot_action_diagnostic import (
 
 PERIOD_NS = round(PERIOD_S * NS_PER_SECOND)
 POLICY_TRIAL_S = 30.
+# Measured gripper angle -> the angle the policy saw in simulation. Holding the 25 mm cube, the real jaws stop at
+# 0.120 rad and the simulated ones at 0.058 rad. Open angles are equal.
+GRIPPER_REAL_RAD, GRIPPER_SIM_RAD = (.120, .200, 1.75), (.058, .200, 1.75)
 JOINT_MAX_AGE_NS = 200_000_000
 CUBE_TOPIC = "/pickplace/cube"
 CANDIDATE_TOPIC = "/pickplace/policy_candidate"
@@ -281,10 +284,10 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
     if limits is None:
         limits = np.asarray([control["joint_limits_rad"][name] for name in JOINT_NAMES]).T
     check = ready_path_checker(control, worktable_z_mm) if prepare else None
-    move = prepare_deadline = ready_at = policy_started_at = None
+    move = prepare_deadline = ready_at = policy_started_at = sent = None
 
     def next_goal(joint, applied):
-        nonlocal move, prepare_deadline, ready_at, policy_started_at
+        nonlocal move, prepare_deadline, ready_at, policy_started_at, sent
         if prepare and policy_started_at is None:
             if prepare_deadline is None:
                 move = ReadyMove(joint.value, check)
@@ -310,11 +313,18 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
             raise StopIteration
 
         prior = np.clip(np.asarray(applied.value, dtype=float), *limits)  # Ticks can round past a joint limit.
+        if sent is not None:
+            # As in training: the target just sent. Its echo from Jetson can arrive one step late, which would drop
+            # every second wrist and XYZ increment.
+            prior = sent
         measured = np.asarray(joint.value, dtype=float)
         measured_xyz, _ = tcp_pose(measured)
         state, xyz = joint, measured_xyz
         if applied_state:
             state, xyz = replace(joint, value=prior), tcp_pose(prior)[0]
+        elif control.get("xyz_reference") == "command":
+            gripper = np.interp(measured[5], GRIPPER_REAL_RAD, GRIPPER_SIM_RAD)
+            state = replace(joint, value=np.r_[measured[:5], gripper])
         action_at = clock()
         action = next_action(state, Sample(applied.stamp, applied.received_ns, prior))
         if action is None:
@@ -326,6 +336,9 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
         goal = preview.targets_rad
         if goal is None:
             raise ValueError(preview.reason)
+        if execute and control.get("xyz_reference") == "command":
+            step = DRIVER_SPEED_LIMITS_RAD_S * PERIOD_S
+            sent = prior + np.clip(goal - prior, -step, step)
         if policy_started_at is None:
             policy_started_at = action_at
         return goal, dict(phase="policy", action=np.asarray(action).tolist(), goal_rad=goal.tolist(),

@@ -219,7 +219,8 @@ class Week9ControlTests(unittest.TestCase):
                             emit=rows.append, clock=io.clock.monotonic)
         self.assertEqual(result["reason"], "completed", result)
         last = [row for row in rows if row.get("phase") == "policy"][-1]
-        np.testing.assert_array_equal(states[-1], last["measured_rad"])
+        np.testing.assert_array_equal(states[-1][:5], last["measured_rad"][:5])
+        self.assertAlmostEqual(states[-1][5], last["measured_rad"][5], delta=.0016)  # Open jaws: within one tick.
         step = np.asarray(last["requested_tcp_xyz_m"]) - tcp_pose(last["applied_rad"])[0]
         np.testing.assert_allclose(step, [.2 * .008 * 1.6, 0., 0.], atol=1e-9)
 
