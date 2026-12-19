@@ -1,6 +1,10 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-from pick_place_sac.arm_io_feedback import AppliedTargetBus
+from pick_place_sac.arm_io_feedback import AppliedTargetBus, load_worktable_z_mm
 from pick_place_sac.record_robot_feedback import JOINT_NAMES
 
 
@@ -41,6 +45,32 @@ class AppliedTargetBusTests(unittest.TestCase):
         self.bus = AppliedTargetBus(self.delegate, JOINT_NAMES)
         self.bus.report = lambda values: self.events.append(("feedback", values))
 
+    def test_shared_worktable_setting_defaults_to_mujoco_floor(self):
+        from pick_place_sac.env import PickPlaceEnv
+
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "pick_place_config.yaml"
+            config.write_text("robot:\n  worktable_z_mm: null\n", encoding="utf-8")
+            with PickPlaceEnv() as env:
+                self.assertAlmostEqual(load_worktable_z_mm(path=config), env.surface_z_m * 1000)
+            for value in ("true", ".nan", ".inf", '"-4.75"'):
+                with self.subTest(value=value):
+                    config.write_text(f"robot:\n  worktable_z_mm: {value}\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "robot.worktable_z_mm"):
+                        load_worktable_z_mm(path=config)
+            config.write_text("robot:\n  worktable_z_mm: -4.75\n", encoding="utf-8")
+            self.assertEqual(load_worktable_z_mm(path=config), -4.75)
+
+    def test_arm_gain_is_set_on_the_five_arm_servos(self):
+        registers = {}
+        packet = SimpleNamespace(
+            write1ByteTxRx=lambda servo, address, value: registers.__setitem__((servo, address), value),
+            read1ByteTxRx=lambda servo, address: (registers[servo, address], 0, 0))
+        self.delegate._controller = SimpleNamespace(packet_handler=packet)
+        self.delegate.config = SimpleNamespace(servo_id={name: i for i, name in enumerate(JOINT_NAMES, 1)})
+        self.bus.set_arm_gain()
+        self.assertEqual(registers, {(i, a): v for i in range(1, 6) for a, v in ((55, 1), (21, 32))})
+
     def test_feedback_follows_successful_write_and_uses_transmitted_ticks(self):
         targets = [0.0, -0.216, 0.357, 0.18, 0.084, 0.612]
         self.bus.write_positions(targets, 30, 4)
@@ -71,6 +101,19 @@ class AppliedTargetBusTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "disable failed"):
             self.bus.disable_torque()
         self.assertEqual(self.events[-1], ("feedback", None))
+
+    def test_hold_requires_goal_and_torque_readback_from_each_servo(self):
+        packet = Mock()
+        packet.read1ByteTxRx.return_value = (1, 0, 0)
+        packet.readTxRx.return_value = ([25, 0], 0, 0)
+        self.delegate._controller = SimpleNamespace(packet_handler=packet)
+        self.delegate.config = SimpleNamespace(servo_id=dict(zip(JOINT_NAMES, range(1, 7))))
+        self.bus.verify_hold([.25] * 6)
+        self.assertEqual(packet.read1ByteTxRx.call_count, 6)
+        self.assertEqual(packet.readTxRx.call_count, 6)
+        packet.readTxRx.return_value = ([24, 0], 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "held target"):
+            self.bus.verify_hold([.25] * 6)
 
 
 if __name__ == "__main__":

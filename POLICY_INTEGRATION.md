@@ -73,6 +73,35 @@ action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 - **C 어댑터 변경:** `real_robot_ik.preview_target(action, measured_xyz, previous_target, …)`에 넘기는 기준점을 `measured_xyz` 대신 `tcp_pose(previous_target)`의 위치로 바꾼다(정책 묶음의 `xyz_reference`가 `command`일 때). 관측 33차원은 바꾸지 않는다. q·qvel·TCP·접근축은 실측값 그대로, command(12–17)는 방금 보낸 목표다.
 - **안전:** 목표가 실측과 떨어져 쌓일 수 있다(예: 작업판에 막힌 채 계속 내려가는 명령). 작업공간 Z 하한(6 mm)과 C의 안전 평면은 목표에 그대로 걸린다. 목표와 실측 TCP의 차이가 일정 값(예: 30 mm)을 넘으면 정지하는 검사를 C 안전 장치에 두기를 권한다.
 
+## ROS 2 후보 출력과 기록 재생
+
+40 ms 실행은 `ros_policy_candidate stream --bundle <경로>`를 사용한다. `--prepare`를 지정하면 준비 자세에 도달한 뒤 같은 루프에서 SAC를 시작한다. `--actions <JSON>`은 직접 Action 입력으로 같은 매핑과 IK를 사용한다. `--execute`를 지정하면 Week9 토크 서비스를 호출하고, `/joint_targets`로 목표를 보내며, 종료 시 `/robot/hold`로 마지막 적용 목표를 유지한다. 최종 로그에 Jetson 최초 정지 사유와 유지 확인 결과가 남는다. [실행 명령](REAL_ROBOT_CHECKLIST.md#8-40-ms-연속-정책-제어)
+
+준비 경로는 관절 한계, 작업판에 대한 팔 링크·집게 형상 간섭을 검사한다. 실물 준비와 Jetson은 기본으로 Week9 기반 MuJoCo 모델의 작업판 상면을 사용한다. 설치별로 확인한 높이가 있으면 `source_code/pick_place_config.yaml`의 `robot.worktable_z_mm`에 지정한다. 직접 경로에 작업판 간섭이 있으면 고정 중간 자세를 거치는 두 구간을 검사한다. `--prepare`는 실측 관절값과 적용 목표로 준비 자세 도달을 확인한 뒤 SAC로 전환한다. [ROS 2 관절 목표 형식](INTERFACE.md)
+
+이전 목표 관측, 손목 증분과 IK 초기값은 `/robot/applied_joint_targets`를 사용한다. 제어 YAML에 `xyz_reference: command`가 있으면 관측은 실측값을 쓰고 XYZ 증분만 적용 목표의 TCP에 더한다(A의 새 정책). 집게 각도는 시뮬레이션 눈금으로 바꿔 넣는다(큐브를 쥔 각도: 실물 0.120 → 시뮬레이션 0.058 rad). 이 키가 없는 기존 정책의 `stream --bundle`은 서보 지연의 임시 대책으로 관절·TCP 관측과 XYZ 증분의 기준에 적용 목표와 그 FK를 쓴다. `--actions`의 XYZ 증분은 실측 TCP에 더한다. 로그에는 실측 관절과 TCP를 남긴다. 실물 스트림은 40 ms마다 새 목표를 계산한다. Jetson은 고정 40 ms 타이머에서 최신 목표에 Week9 관절별 속도 상한을 한 번 적용한다. TCP Z 6 mm는 요청 목표 클리핑과 관측 정규화에 사용한다. 실제 하강 차단에는 실측 작업판에 대한 TCP 및 턱 여유를 사용한다.
+
+`pick_place_sac.ros_policy_candidate`는 40 ms Sensor36 정책 묶음을 사용한다. `/real/joint_states`와 `/robot/applied_joint_targets`는 `sensor_msgs/msg/JointState`, `/pickplace/cube`는 `std_msgs/msg/String`이다. 관절 위치와 같은 샘플에서 `base_link` TCP를 계산한다. `--publish-candidates`로 선택하는 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 후보 토픽이다. 기본 출력은 표준 출력의 JSONL이다.
+
+MuJoCo와 미리보기는 원본 YAML의 `timing.rate_reference_period_s`로 주기별 증분을 계산한다. 25 ms 프로필의 증분에는 40 ms에서 `1.6`을 곱한다. 기준 주기 키가 없는 이전 프로필은 기존 주기당 값을 사용한다. 양쪽 모두 작업공간·관절 한계 내에서 IK와 백트래킹을 계산한다. IK가 해를 찾지 못하면 시뮬레이션과 실물 스트림은 팔·손목 적용 목표를 유지하고 정책의 그리퍼 목표를 처리한다. 관찰용 ROS 후보 모드는 해당 주기를 차단한다. YAML 해시 검증은 LF/CRLF 변환을 허용하며 정책 ZIP 해시는 바이트 단위로 비교한다.
+
+다음 명령은 `source_code`에서 실행한다. 실물 후보 모드는 실습 ROS 2 환경을 source한 터미널과 `rclpy`를 불러올 수 있는 정책 Python 환경이 필요하다. 정지한 준비 자세에서 프로세스를 시작하면 정책 센서 기억을 한 번 초기화한다. `<...>`는 실제 파일이나 경로로 바꾼다.
+
+```bash
+python3 -B -m pick_place_sac.ros_policy_candidate live \
+  --bundle <40ms-sensor36-bundle> --duration 10 > live_candidates.jsonl
+
+python3 -B -m pick_place_sac.ros_policy_candidate replay \
+  --bundle <40ms-sensor36-bundle> --feedback feedback.jsonl \
+  --vision vision.jsonl > replay_candidates.jsonl
+```
+
+화면에 후보를 구독할 경우 `live`에 `--publish-candidates`를 추가하고 `ros2 topic echo /pickplace/policy_candidate std_msgs/msg/String`으로 확인한다. 적용 목표 피드백이 없는 정지 센서 점검에서는 `--assume-stationary-hold`를 선택할 수 있다. 이때 이전 목표 입력의 출처는 `assumed_stationary_hold`로 기록한다.
+
+- `feedback.jsonl`은 `pick_place_sac.record_robot_feedback`의 형식을 사용한다. `vision.jsonl`은 `/pickplace/cube` JSON을 한 줄에 하나씩 넣으며, 수신 시각 `received_ros_ns`가 있으면 이를 사용한다. 이 필드가 없으면 재생에서 촬영 시각을 수신 시각으로 가정한다. `/ee_pose` 기록은 기존 비교용으로 보존하고 후보 노드는 같은 관절 샘플에서 TCP를 계산한다.
+- 각 후보 줄에 실제 타이머 간격, 관절·큐브 데이터 나이와 전송 지연, 추론·IK 시간, 차단 사유를 기록한다. 관절 상태는 200 ms, 적용 목표는 250 ms를 기준으로 확인한다. 무효·오래된 카메라 결과는 학습 때 사용한 검출 유효성·경과 시간 입력으로 반영한다. ROS 시계가 역행하면 프로세스를 다시 시작해 시간과 관측 상태를 초기화한다.
+- 현장에서는 PC·Jetson 시계와 QoS, 40 ms 타이머 지터, 관절 갱신·속도 차분 품질, 적용 목표 피드백, 실측 FK와 작업공간, 속도·그리퍼 한계를 확인한다. 현재 추론 시간과 후보 생성 검증은 로컬·기록 재생 결과다.
+
 ## Dry-run 절차 (명령 미발행)
 
 ```powershell
@@ -107,7 +136,7 @@ for frame in aligned_feedback(read_jsonl(open("feedback.jsonl"))):
 1. **접근축.** `RobotDryRun.preview`는 쿼터니언의 x축을 관측 21–23에 넣는다. 정책은 z축(`policy_approach_axis`)으로 학습했다. x축을 넣으면 관측 최대 차이 1.41이 생긴다.
 2. **`reset()` 호출 시점.** 준비 자세에서 시작 신호 직전에 한 번 호출한다.
 3. **관절 속도.** 시뮬레이션은 드라이버 설정값 `[0.35,0.35,0.35,0.45,0.55,0.60] rad/s`를 잠정 적용한다. 실제 속도와 명령→움직임 지연을 측정해 A에 전달한다.
-4. **차단 프레임.** 파지 높이에서 측정 TCP z가 작업공간 하한 6 mm 아래로 내려가거나(`tcp_outside_workspace`) wrist_flex가 상한에 닿을 수 있다(`measured_joint_outside_limits`). 차단은 유지하고 빈도를 기록한다.
+4. **차단 프레임.** 실물 스트림은 파지 높이에서 실측 작업판 여유를 검사한다. 관절이나 TCP의 나머지 작업공간 한계로 차단될 때는 `measured_joint_outside_limits`, `tcp_outside_workspace` 등의 사유를 기록한다.
 5. **IK 수용 기준.** C 미리보기 IK는 잔차 1 mm 초과를 거부한다. 거부 빈도를 기록한다.
 6. **주기·지연.** 측정값을 `policy_control.yaml`의 `measured_hardware_period_s`, `measured_hardware_latency_s`에 기록할 수 있게 전달한다.
 

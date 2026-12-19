@@ -68,6 +68,14 @@ def joint_fields(message, targets=None):
     }
 
 
+def joint_message_record(message, topic, received_ns):
+    """Normalize named JointState vectors and retain their source and receive times."""
+    fields = joint_fields(message)
+    fields.pop("last_applied_target_rad")
+    fields.pop("last_applied_target_stamp_ns")
+    return dict(topic=topic, source_stamp_ns=header_stamp_ns(message), received_ros_ns=received_ns, **fields)
+
+
 def pose_fields(message):
     p = message.pose.position
     q = message.pose.orientation

@@ -139,6 +139,7 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
         success_config = self.controller.config["success"]
         threshold = success_config["bilateral_and_floor_force_n"]
         upright_cos = np.cos(np.deg2rad(success_config["upright_deg"]))
+        reward_contacts = getattr(self, "_sample_reward_contacts", None)
         interference = set()
         touched_cube = False
         jaw_geoms = set()
@@ -184,6 +185,8 @@ class PolicyPickPlaceEnv(PickPlaceEnv):
                 robot_contact=contacts["robot_cube_contact"], open_reached=open_reached,
                 upright=rotation[2, 2] >= upright_cos,
             )
+            if reward_contacts is not None:
+                reward_contacts(lifted=tracker.lifted, bilateral=bilateral, floor_supported=floor_supported)
             self._released |= tracker.placed and floor_supported and open_reached and not contacts["robot_cube_contact"]
             if not tracker.terminated and not tracker.truncated and not deadline:
                 half = self.cube_side_length_m / 2

@@ -4,9 +4,17 @@
 
 SAC 아카이브 식별자는 `pick-place-obs33-action6-v1`이다. 정책 로딩, 정규화된 Observation과 Action의 정확한 범위, 기록 센서 프레임 JSON 및 하드웨어 출력 없는 명령 미리보기는 [SAC_ROBOT_DRY_RUN.md](SAC_ROBOT_DRY_RUN.md)에 정리했다.
 
+Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targets`, `/pickplace/cube`를 받아 40 ms마다 추론한다. TCP는 같은 관절 샘플에서 FK로 계산한다. 단, 제어 YAML에 `xyz_reference: command`가 없는 정책의 `stream --bundle`은 서보 지연(약 0.2초)의 임시 대책으로 관절 위치와 TCP 관측에 실측값 대신 적용 목표를 넣는다(관절 속도는 실측). 배열 순서와 크기는 같다. 선택 출력 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 진단 메시지다. 실행과 기록 재생은 [정책 연동 문서](POLICY_INTEGRATION.md#ros-2-후보-출력과-기록-재생)를 따른다.
+
+준비 자세와 SAC 실행 PC는 Week9의 `/joint_targets`에 `sensor_msgs/msg/JointState`로 관절 이름과 절대 각도(rad)를 보낸다. 토크를 켜거나 명시적으로 해제할 때는 `/robot/set_torque`(`std_srvs/srv/SetBool`)를 사용한다. `/robot/hold`(`std_srvs/srv/Trigger`)는 남은 이동을 취소하고 마지막 전송 목표의 유지 상태를 확인한다.
+
+준비 경로에는 `header.frame_id=ready_pose`를 지정하고 Week9 타이머를 사용한다. `header.frame_id=policy_stream`이면 40 ms 타이머마다 최신 목표에 Week9 관절별 속도 제한을 한 번 적용한다. PC와 Jetson은 Week9 기반 모델의 작업판 상면을 공유한다. `source_code/pick_place_config.yaml`의 `robot.worktable_z_mm`에 숫자가 있으면 양쪽에서 그 값을 사용한다. 실측 자세와 전송 후보의 턱 최저점을 같은 `base_link` 작업판 평면에 대조하며, 정책 TCP 작업공간은 별도로 적용한다.
+
+`/robot/applied_joint_targets`는 서보에 전송한 각도다. 빈 `position`은 적용 목표를 정책에 사용할 수 없음을 나타낸다. 유효 목표나 서보 피드백이 0.5초 끊기거나 구동이 차단되면 Jetson이 남은 이동을 취소하고 새 목표를 받지 않는다. PC는 종료 시 `/robot/hold`를 호출하고 최초 Jetson 정지 사유를 `stop_reason`에, 서보 목표·토크 확인 결과를 `hold_confirmed`에 기록한다. 토크 해제는 팔이 지지된 상태에서 C가 요청한다.
+
 A의 학습 실험도 같은 배열 계약을 사용한다. 동봉된 기존 Dry-run 아카이브와 기본 환경은 기존 제어 프로필을 사용한다. 새 실험 아카이브는 함께 저장된 `policy_control.yaml`과 `run.json`의 실제 유효 증분·주기·지연을 사용한다. 새 아카이브의 Dry-run 및 평가는 설정 해시를 대조한다. C의 실측 주기와 지연은 아직 입력되지 않았다. [실험용 설정과 검증](RL_TRAINING.md)
 
-C의 `real_robot_dry_run`은 기존 프로필의 스텝당 증분으로 명령을 계산한다. 새 A 아카이브의 시간 비례 증분은 A의 `pick_place_sac.dry_run`에서 검증했다. 새 A ZIP을 C의 재생 경로에서 쓰려면 먼저 양쪽에 실제 유효 증분과 주기가 동일하게 들어가는지 합의하고 확인한다.
+C의 `real_robot_dry_run`과 MuJoCo는 원본 YAML에서 제어 주기별 유효 증분을 계산한다. `timing.rate_reference_period_s`가 없는 기존 프로필은 YAML의 스텝당 증분을 그대로 사용한다.
 
 아래 스키마, 값, 상태명은 팀 검토용 제안이다. 과제의 좌표 범위와 성공·시간 기준은 [PROJECT_DESIGN.md](PROJECT_DESIGN.md)의 공통 조건을 따른다. [7조 계획서](<docs/7조_텀프로젝트_계획서 (1).pdf>) p. 1에 있는 `/joint_states`, `/target_pose`, `/gripper_open` 이름을 출발점으로 삼는다. 메시지 타입, 반영 주기와 제어 파라미터는 합의 후 동결한다.
 

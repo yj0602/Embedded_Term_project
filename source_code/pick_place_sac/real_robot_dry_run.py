@@ -12,14 +12,15 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-from .inference import CONTRACT, SACInference
+from .inference import ACTION_SIZE, CONTRACT, SACInference, normalized_vector
 from .observation import CubeDetection, PolicyObservation
 from .real_robot_feedback import NS_PER_SECOND, aligned_feedback, positive_ns, read_jsonl, vector
-from .real_robot_ik import preview_target, tcp_kinematics
+from .real_robot_ik import preview_target, tcp_in_workspace, tcp_kinematics
 from .record_robot_feedback import JOINT_NAMES
 
 
 DEFAULT_TASK = Path(__file__).resolve().parents[1] / "pick_place_config.yaml"
+JOINT_LIMIT_TOL_RAD = .01
 FK_POSITION_TOLERANCE_M = 0.005
 FK_AXIS_TOLERANCE_RAD = math.radians(5)
 STATIONARY_MAX_RAD_S = 0.10
@@ -90,7 +91,7 @@ class RobotDryRun:
         self.assume_stationary_hold = assume_stationary_hold
         self.hold_reference = None
 
-    def preview(self, frame):
+    def preview(self, frame, *, action_only=False):
         result = {
             "mode": "real_robot_replay", "hardware_output": False, "contract": CONTRACT,
             "stamp_ns": frame.stamp_ns, "pose_stamp_ns": frame.pose_stamp_ns,
@@ -106,7 +107,8 @@ class RobotDryRun:
         if not 0 <= frame.time_s < self.max_time_s:
             return {**result, "reasons": ["episode_time_outside_limit"]}
         low, high = self.limits
-        if np.any(frame.position < low) or np.any(frame.position > high):
+        # A joint held at its limit reads slightly past it (encoder rounding, servo overshoot).
+        if np.any(frame.position < low - JOINT_LIMIT_TOL_RAD) or np.any(frame.position > high + JOINT_LIMIT_TOL_RAD):
             return {**result, "reasons": ["measured_joint_outside_limits"]}
 
         prior = frame.last_target
@@ -133,7 +135,7 @@ class RobotDryRun:
         result["fk_position_error_m"] = fk_error
         if fk_error > FK_POSITION_TOLERANCE_M or approach @ expected_approach < math.cos(FK_AXIS_TOLERANCE_RAD):
             return {**result, "reasons": ["recorded_tcp_and_joint_fk_disagree"]}
-        if np.any(frame.tcp_xyz_m < self.workspace[:, 0]) or np.any(frame.tcp_xyz_m > self.workspace[:, 1]):
+        if not tcp_in_workspace(frame.tcp_xyz_m, self.workspace, check_min_z=not action_only):
             return {**result, "reasons": ["tcp_outside_workspace"]}
 
         self.vision.update(frame)
@@ -141,22 +143,36 @@ class RobotDryRun:
             time_s=frame.time_s, q=frame.position, qvel=frame.velocity, command=prior,
             tcp_xyz=frame.tcp_xyz_m, approach_axis=approach, detector=self.vision,
         )
+        result.update(observation=obs.tolist(), vision_valid=bool(obs[30]))
         start = time.perf_counter()
-        action = self.policy.predict(obs)
+        try:
+            action = self.policy.predict(obs)
+            action = normalized_vector(action, ACTION_SIZE, "Action")
+        except (TypeError, ValueError) as exc:
+            return {**result, "reasons": ["invalid_policy_action"], "error": str(exc),
+                    "inference_ms": (time.perf_counter() - start) * 1000}
+        except RuntimeError as exc:
+            return {**result, "reasons": ["policy_inference_error"], "error": str(exc),
+                    "inference_ms": (time.perf_counter() - start) * 1000}
         after_inference = time.perf_counter()
-        candidate = preview_target(
-            action, frame.tcp_xyz_m, prior, self.limits, self.config, self.preview_period_s
-        )
+        result.update(action=action.tolist(), inference_ms=(after_inference - start) * 1000)
+        if action_only:
+            result["status"] = "action"
+            return result
+        try:
+            candidate = preview_target(action, frame.tcp_xyz_m, prior, self.limits, self.config, self.preview_period_s)
+        except np.linalg.LinAlgError as exc:
+            return {**result, "reasons": ["ik_solver_error"], "error": str(exc),
+                    "ik_ms": (time.perf_counter() - after_inference) * 1000}
         ik_ms = (time.perf_counter() - after_inference) * 1000
         result.update(
             status="candidate" if candidate.targets_rad is not None else "blocked",
             reasons=[candidate.reason] if candidate.reason else [],
-            observation=obs.tolist(), vision_valid=bool(obs[30]), action=action.tolist(),
             requested_tcp_xyz_m=candidate.requested_tcp_xyz_m.tolist(),
             solved_tcp_xyz_m=None if candidate.solved_tcp_xyz_m is None else candidate.solved_tcp_xyz_m.tolist(),
             joint_target_rad=None if candidate.targets_rad is None else dict(zip(JOINT_NAMES, candidate.targets_rad.tolist())),
             ik_residual_m=candidate.residual_m, motion_scale=candidate.motion_scale,
-            inference_ms=(after_inference - start) * 1000, ik_ms=ik_ms,
+            ik_ms=ik_ms,
         )
         return result
 
