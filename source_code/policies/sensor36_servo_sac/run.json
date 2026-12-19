@@ -1,0 +1,49 @@
+{
+  "bundle_version": "pick-place-obs33-policy-bundle-v1",
+  "contract": "pick-place-obs33-action6-v1",
+  "policy_file": "policy.zip",
+  "policy_kind": "sensor36",
+  "policy_sha256": "59d2e57101a3594eb9fba63cce53045fd8c9d1c63094d1cff307707b6054a57b",
+  "source_policy": "outputs\\servolag_20261219\\from_desktop\\sacr2d_s49101_policy_sac_20000.zip",
+  "history_frames": 0,
+  "reset_required": true,
+  "control_period_s": 0.04,
+  "control_sha256": "2de67c88151f060c593f15a66604ef6b2733eefae9133d7b6f0be6820fb5f5e8",
+  "effective_joint_low_rad": [
+    -1.91986,
+    -1.74532,
+    -1.69,
+    -1.65806,
+    -2.74384,
+    -0.17453
+  ],
+  "effective_joint_high_rad": [
+    1.91986,
+    1.74532,
+    1.69,
+    1.65806,
+    2.8412,
+    1.74532
+  ],
+  "tcp_workspace_m": [
+    [
+      0.18,
+      0.42
+    ],
+    [
+      -0.12,
+      0.12
+    ],
+    [
+      0.006,
+      0.12
+    ]
+  ],
+  "target_center_xy_m": [
+    0.39,
+    0.0
+  ],
+  "max_physics_time_s": 30.0,
+  "approach_axis": "z axis of the base_link /ee_pose orientation (MuJoCo EE x axis)",
+  "hardware_validated": false
+}

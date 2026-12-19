@@ -40,6 +40,8 @@ STS_PRESENT_POSITION = 56
 STS_MOVING = 66
 # The stored gain of 16 left the raised shoulder 0.086 rad low. 32 left it 0.034 rad low.
 ARM_POSITION_P = 32
+# The jaws hold the 25 mm cube at 0.286 rad on the servo and at 0.138 rad in the model.
+GRIPPER_ZERO_OFFSET_RAD = -.148
 
 
 def load_worktable_z_mm(*, path=TASK_CONFIG):
@@ -453,7 +455,8 @@ def main(args=None):
         config = load_joint_config(str(share / "config" / "joints.yaml"))
         if tuple(config.joint_names) != JOINT_NAMES:
             raise ValueError("Unexpected Week9 joint order")
-        config = replace(config, max_vel_rad_s={
+        config = replace(config, zero_offset_rad={**config.zero_offset_rad, "gripper": GRIPPER_ZERO_OFFSET_RAD},
+                         max_vel_rad_s={
             name: min(config.max_vel_rad_s[name], speed)
             for name, speed in zip(config.joint_names, DRIVER_SPEED_LIMITS_RAD_S, strict=True)
         })

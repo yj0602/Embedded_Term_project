@@ -20,6 +20,7 @@ from .record_robot_feedback import JOINT_NAMES
 
 
 DEFAULT_TASK = Path(__file__).resolve().parents[1] / "pick_place_config.yaml"
+JOINT_LIMIT_TOL_RAD = .01
 FK_POSITION_TOLERANCE_M = 0.005
 FK_AXIS_TOLERANCE_RAD = math.radians(5)
 STATIONARY_MAX_RAD_S = 0.10
@@ -106,7 +107,8 @@ class RobotDryRun:
         if not 0 <= frame.time_s < self.max_time_s:
             return {**result, "reasons": ["episode_time_outside_limit"]}
         low, high = self.limits
-        if np.any(frame.position < low) or np.any(frame.position > high):
+        # A joint held at its limit reads slightly past it (encoder rounding, servo overshoot).
+        if np.any(frame.position < low - JOINT_LIMIT_TOL_RAD) or np.any(frame.position > high + JOINT_LIMIT_TOL_RAD):
             return {**result, "reasons": ["measured_joint_outside_limits"]}
 
         prior = frame.last_target
