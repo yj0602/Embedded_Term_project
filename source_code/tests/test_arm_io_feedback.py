@@ -61,6 +61,16 @@ class AppliedTargetBusTests(unittest.TestCase):
             config.write_text("robot:\n  worktable_z_mm: -4.75\n", encoding="utf-8")
             self.assertEqual(load_worktable_z_mm(path=config), -4.75)
 
+    def test_arm_gain_is_set_on_the_five_arm_servos(self):
+        registers = {}
+        packet = SimpleNamespace(
+            write1ByteTxRx=lambda servo, address, value: registers.__setitem__((servo, address), value),
+            read1ByteTxRx=lambda servo, address: (registers[servo, address], 0, 0))
+        self.delegate._controller = SimpleNamespace(packet_handler=packet)
+        self.delegate.config = SimpleNamespace(servo_id={name: i for i, name in enumerate(JOINT_NAMES, 1)})
+        self.bus.set_arm_gain()
+        self.assertEqual(registers, {(i, a): v for i in range(1, 6) for a, v in ((55, 1), (21, 32))})
+
     def test_feedback_follows_successful_write_and_uses_transmitted_ticks(self):
         targets = [0.0, -0.216, 0.357, 0.18, 0.084, 0.612]
         self.bus.write_positions(targets, 30, 4)

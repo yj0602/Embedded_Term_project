@@ -101,4 +101,4 @@ Dry-run에서 현재 자세가 준비 자세와 다르면 경로만 표시한다
 
 통합 실행은 준비 단계에서 토크를 켜고, 실측·적용 목표와 카메라가 준비되면 토크를 유지한 채 SAC로 넘어간다. 준비 또는 센서 확인에 실패하거나 Ctrl+C로 중단하면 남은 목표를 취소하고 자세 유지를 요청한다. 정책 시간은 첫 SAC Action부터 계산한다.
 
-직접 Action은 `--bundle` 대신 `--actions <actions.json>`을 사용한다. 배열 순서는 XYZ, Wrist Roll, Wrist Flex, 그리퍼이며 그리퍼 Action의 `+1`은 열기, `-1`은 닫기다. 정책과 직접 입력은 실측 TCP와 직전 적용 관절을 사용하는 같은 IK를 거친다. Jetson은 고정 40 ms 타이머에서 최신 목표에 Week9 관절별 속도 제한을 한 번 적용한다. 로그의 `requested_tcp_xyz_m`, `goal_tcp_xyz_m`, `tcp_xyz_m`은 요청, 보간 전 IK 관절 목표의 TCP, 실측 FK다. `policy_cube_xy_m`과 `policy_cube_yaw_rad`는 Sensor36에 저장된 검출값이며 yaw는 사각형 대칭으로 π/2 주기다. `policy_cube_yaw_sin_cos`에 정책에 전달된 yaw의 두 성분을 기록한다.
+직접 Action은 `--bundle` 대신 `--actions <actions.json>`을 사용한다. 배열 순서는 XYZ, Wrist Roll, Wrist Flex, 그리퍼이며 그리퍼 Action의 `+1`은 열기, `-1`은 닫기다. 정책과 직접 입력은 같은 IK를 거친다. XYZ 증분의 기준은 정책이 적용 목표의 TCP, 직접 입력이 실측 TCP다. Jetson은 고정 40 ms 타이머에서 최신 목표에 Week9 관절별 속도 제한을 한 번 적용한다. 로그의 `requested_tcp_xyz_m`, `goal_tcp_xyz_m`, `tcp_xyz_m`은 요청, 보간 전 IK 관절 목표의 TCP, 실측 FK다. `policy_cube_xy_m`과 `policy_cube_yaw_rad`는 Sensor36에 저장된 검출값이며 yaw는 사각형 대칭으로 π/2 주기다. `policy_cube_yaw_sin_cos`에 정책에 전달된 yaw의 두 성분을 기록한다.

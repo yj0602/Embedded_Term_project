@@ -1,7 +1,7 @@
 """Preview, replay, or stream Sensor36 Actions on the 40 ms policy schedule."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -272,8 +272,12 @@ def print_record(result):
 
 
 def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL_S, limits=None,
-               prepare=False, worktable_z_mm=None, emit=print_record, clock=time.monotonic):
-    """Map direct and SAC Actions to the same Week9 JointState targets."""
+               prepare=False, worktable_z_mm=None, applied_state=False, emit=print_record, clock=time.monotonic):
+    """Map direct and SAC Actions to the same Week9 JointState targets.
+
+    applied_state: use the applied target as the current pose for the policy input and the XYZ increment. The
+    policy was trained without servo lag, and the measured joints of the real arm trail the target by about 0.2 s.
+    """
     if limits is None:
         limits = np.asarray([control["joint_limits_rad"][name] for name in JOINT_NAMES]).T
     check = ready_path_checker(control, worktable_z_mm) if prepare else None
@@ -307,13 +311,16 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
 
         prior = np.asarray(applied.value, dtype=float)
         measured = np.asarray(joint.value, dtype=float)
+        measured_xyz, _ = tcp_pose(measured)
+        state, xyz = joint, measured_xyz
+        if applied_state:
+            state, xyz = replace(joint, value=prior), tcp_pose(prior)[0]
         action_at = clock()
-        action = next_action(joint, Sample(applied.stamp, applied.received_ns, prior))
+        action = next_action(state, Sample(applied.stamp, applied.received_ns, prior))
         if action is None:
             if prepare and policy_started_at is None:
                 return READY_RAD, dict(phase="prepare", **ready_feedback(measured))
             return None
-        xyz, _ = tcp_pose(measured)
         preview = preview_target(action, xyz, prior, limits, control, PERIOD_S,
                                  driver_rate_limit=False, hold_on_ik_rejection=True, check_min_z=False)
         goal = preview.targets_rad
@@ -322,7 +329,7 @@ def run_stream(io, control, next_action, *, execute=False, duration=POLICY_TRIAL
         if policy_started_at is None:
             policy_started_at = action_at
         return goal, dict(phase="policy", action=np.asarray(action).tolist(), goal_rad=goal.tolist(),
-                          measured_rad=measured.tolist(), applied_rad=prior.tolist(), tcp_xyz_m=xyz.tolist(),
+                          measured_rad=measured.tolist(), applied_rad=prior.tolist(), tcp_xyz_m=measured_xyz.tolist(),
                           requested_tcp_xyz_m=preview.requested_tcp_xyz_m.tolist(),
                           goal_tcp_xyz_m=preview.solved_tcp_xyz_m.tolist(), ik_reason=preview.reason)
 
@@ -404,7 +411,8 @@ def stream(args):
             print_record(row)
 
         result = run_stream(io, control, next_action, execute=args.execute, duration=args.duration, limits=limits,
-                            prepare=args.prepare, worktable_z_mm=worktable_z_mm, emit=emit)
+                            prepare=args.prepare, worktable_z_mm=worktable_z_mm,
+                            applied_state=loop is not None and control.get("xyz_reference") != "command", emit=emit)
         return 0 if result["reason"] == "completed" and (
             not args.execute or (result["hold_confirmed"] and result.get("policy_started", True))) else 2
     finally:

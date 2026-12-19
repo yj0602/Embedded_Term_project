@@ -4,7 +4,7 @@
 
 SAC 아카이브 식별자는 `pick-place-obs33-action6-v1`이다. 정책 로딩, 정규화된 Observation과 Action의 정확한 범위, 기록 센서 프레임 JSON 및 하드웨어 출력 없는 명령 미리보기는 [SAC_ROBOT_DRY_RUN.md](SAC_ROBOT_DRY_RUN.md)에 정리했다.
 
-Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targets`, `/pickplace/cube`를 받아 40 ms마다 추론한다. TCP는 같은 관절 샘플에서 FK로 계산한다. 선택 출력 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 진단 메시지다. 실행과 기록 재생은 [정책 연동 문서](POLICY_INTEGRATION.md#ros-2-후보-출력과-기록-재생)를 따른다.
+Sensor36 ROS 2 후보 노드는 `/real/joint_states`, `/robot/applied_joint_targets`, `/pickplace/cube`를 받아 40 ms마다 추론한다. TCP는 같은 관절 샘플에서 FK로 계산한다. 단, 제어 YAML에 `xyz_reference: command`가 없는 정책의 `stream --bundle`은 서보 지연(약 0.2초)의 임시 대책으로 관절 위치와 TCP 관측에 실측값 대신 적용 목표를 넣는다(관절 속도는 실측). 배열 순서와 크기는 같다. 선택 출력 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 진단 메시지다. 실행과 기록 재생은 [정책 연동 문서](POLICY_INTEGRATION.md#ros-2-후보-출력과-기록-재생)를 따른다.
 
 준비 자세와 SAC 실행 PC는 Week9의 `/joint_targets`에 `sensor_msgs/msg/JointState`로 관절 이름과 절대 각도(rad)를 보낸다. 토크를 켜거나 명시적으로 해제할 때는 `/robot/set_torque`(`std_srvs/srv/SetBool`)를 사용한다. `/robot/hold`(`std_srvs/srv/Trigger`)는 남은 이동을 취소하고 마지막 전송 목표의 유지 상태를 확인한다.
 

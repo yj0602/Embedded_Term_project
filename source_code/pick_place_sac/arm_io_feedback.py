@@ -32,10 +32,14 @@ TASK_CONFIG = Path(__file__).resolve().parents[1] / "pick_place_config.yaml"
 ROBOT_MODEL = Path(__file__).resolve().parents[1] / "models/robot.xml"
 
 # STS registers 40–66 cover torque, goal position, present position and moving.
+STS_POSITION_P = 21
 STS_TORQUE_ENABLE = 40
 STS_GOAL_POSITION = 42
+STS_LOCK = 55
 STS_PRESENT_POSITION = 56
 STS_MOVING = 66
+# The stored gain of 16 left the raised shoulder 0.086 rad low. 32 left it 0.034 rad low.
+ARM_POSITION_P = 32
 
 
 def load_worktable_z_mm(*, path=TASK_CONFIG):
@@ -88,6 +92,16 @@ class AppliedTargetBus:
             value, result, error = packet.read1ByteTxRx(servo_id, STS_TORQUE_ENABLE)
             if result != 0 or error != 0 or value != 0:
                 raise RuntimeError(f"Could not confirm torque OFF for {name} (servo {servo_id})")
+
+    def set_arm_gain(self):
+        """Set the arm joint P gain. The lock keeps the value stored in the servo unchanged."""
+        packet = self.bus._controller.packet_handler
+        for name in self.names[:5]:
+            servo_id = self.bus.config.servo_id[name]
+            packet.write1ByteTxRx(servo_id, STS_LOCK, 1)
+            packet.write1ByteTxRx(servo_id, STS_POSITION_P, ARM_POSITION_P)
+            if packet.read1ByteTxRx(servo_id, STS_POSITION_P)[0] != ARM_POSITION_P:
+                raise RuntimeError(f"Could not set the P gain of {name}")
 
     def verify_hold(self, positions):
         packet = self.bus._controller.packet_handler
@@ -258,9 +272,10 @@ class ArmWatchdogMixin:
         xyz, orientation = tcp_pose(sent)
         if self._enforce_workspace and not tcp_in_workspace(xyz, self._workspace, check_min_z=False):
             raise ValueError("tcp_outside_workspace")
+        half_tick = np.pi / self._config.ticks_per_rev  # A target on the limit can round past it.
         for name, angle in zip(self._config.joint_names, sent, strict=True):
             low, high = self._config.limit_rad[name]
-            if not low <= angle <= high:
+            if not low - half_tick <= angle <= high + half_tick:
                 raise ValueError(f"{name} actuator target outside joint limits")
         if self._worktable is None:
             raise ValueError("worktable_z_required")
@@ -443,7 +458,9 @@ def main(args=None):
             for name, speed in zip(config.joint_names, DRIVER_SPEED_LIMITS_RAD_S, strict=True)
         })
         bus = AppliedTargetBus(FeetechBus(config), config.joint_names)
+        bus.set_arm_gain()
         node = ArmIo(bus, config, workspace=workspace, worktable=worktable)
+        node.get_logger().info(f"Arm P gain: {ARM_POSITION_P}")
         node.get_logger().info(f"Jaw safety plane: {worktable_z_mm:g} mm in base_link")
         publisher = node.create_publisher(JointState, APPLIED_TARGET_TOPIC, 10)
 

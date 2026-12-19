@@ -125,6 +125,8 @@ def preview_target(action, measured_xyz, previous_target, limits, config, period
     if (measured_xyz.shape != (3,) or previous_target.shape != (6,)
             or not np.isfinite(measured_xyz).all() or not np.isfinite(previous_target).all()):
         raise ValueError("Expected finite TCP and previous target vectors of lengths 3 and 6")
+    if config.get("xyz_reference") == "command":
+        measured_xyz = tcp_pose(previous_target)[0]
     low, high = limits
     workspace = np.asarray(config["tcp_workspace_m"], dtype=float)
     xyz_step, joint_step = action_steps(config, period_s)

@@ -70,7 +70,7 @@ action6 = policy.predict(obs33)    # 40 ms마다 한 번, float32[6] ∈ [-1, 1]
 
 준비 경로는 관절 한계, 작업판에 대한 팔 링크·집게 형상 간섭을 검사한다. 실물 준비와 Jetson은 기본으로 Week9 기반 MuJoCo 모델의 작업판 상면을 사용한다. 설치별로 확인한 높이가 있으면 `source_code/pick_place_config.yaml`의 `robot.worktable_z_mm`에 지정한다. 직접 경로에 작업판 간섭이 있으면 고정 중간 자세를 거치는 두 구간을 검사한다. `--prepare`는 실측 관절값과 적용 목표로 준비 자세 도달을 확인한 뒤 SAC로 전환한다. [ROS 2 관절 목표 형식](INTERFACE.md)
 
-이전 목표 관측, 손목 증분과 IK 초기값은 `/robot/applied_joint_targets`를 사용한다. XYZ 증분은 실측 TCP에 더한다. 실물 스트림은 40 ms마다 새 목표를 계산한다. Jetson은 고정 40 ms 타이머에서 최신 목표에 Week9 관절별 속도 상한을 한 번 적용한다. TCP Z 6 mm는 요청 목표 클리핑과 관측 정규화에 사용한다. 실제 하강 차단에는 실측 작업판에 대한 TCP 및 턱 여유를 사용한다.
+이전 목표 관측, 손목 증분과 IK 초기값은 `/robot/applied_joint_targets`를 사용한다. 제어 YAML에 `xyz_reference: command`가 있으면 관측은 모두 실측값을 쓰고 XYZ 증분만 적용 목표의 TCP에 더한다(A의 새 정책). 이 키가 없는 기존 정책의 `stream --bundle`은 서보 지연의 임시 대책으로 관절·TCP 관측과 XYZ 증분의 기준에 적용 목표와 그 FK를 쓴다. `--actions`의 XYZ 증분은 실측 TCP에 더한다. 로그에는 실측 관절과 TCP를 남긴다. 실물 스트림은 40 ms마다 새 목표를 계산한다. Jetson은 고정 40 ms 타이머에서 최신 목표에 Week9 관절별 속도 상한을 한 번 적용한다. TCP Z 6 mm는 요청 목표 클리핑과 관측 정규화에 사용한다. 실제 하강 차단에는 실측 작업판에 대한 TCP 및 턱 여유를 사용한다.
 
 `pick_place_sac.ros_policy_candidate`는 40 ms Sensor36 정책 묶음을 사용한다. `/real/joint_states`와 `/robot/applied_joint_targets`는 `sensor_msgs/msg/JointState`, `/pickplace/cube`는 `std_msgs/msg/String`이다. 관절 위치와 같은 샘플에서 `base_link` TCP를 계산한다. `--publish-candidates`로 선택하는 `/pickplace/policy_candidate`는 `std_msgs/msg/String` JSON 후보 토픽이다. 기본 출력은 표준 출력의 JSONL이다.
 

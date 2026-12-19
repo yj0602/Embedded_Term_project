@@ -206,6 +206,51 @@ class Week9ControlTests(unittest.TestCase):
         limits = np.asarray(list(io.driver._config.max_vel_rad_s.values())) * .04
         self.assertTrue(np.all(np.abs(np.diff(raw, axis=0)) <= limits + 1e-10))
 
+    def test_command_reference_moves_from_applied_target_but_policy_sees_measured_joints(self):
+        io = LocalWeek9(self)
+        io.bus.frozen = True
+        rows, states = [], []
+
+        def action(joint, _applied):
+            states.append(joint.value.copy())
+            return [.2, 0., 0., 0., 0., -.4]
+
+        result = run_stream(io, {**io.control, "xyz_reference": "command"}, action, execute=True, duration=.4,
+                            emit=rows.append, clock=io.clock.monotonic)
+        self.assertEqual(result["reason"], "completed", result)
+        last = [row for row in rows if row.get("phase") == "policy"][-1]
+        np.testing.assert_array_equal(states[-1], last["measured_rad"])
+        step = np.asarray(last["requested_tcp_xyz_m"]) - tcp_pose(last["applied_rad"])[0]
+        np.testing.assert_allclose(step, [.2 * .008 * 1.6, 0., 0.], atol=1e-9)
+
+    def test_target_on_a_joint_limit_is_not_rejected_by_tick_rounding(self):
+        io = LocalWeek9(self)
+        target = READY_RAD.copy()
+        target[2] = io.driver._config.limit_rad["elbow_flex"][1]
+        io.driver._check_target(target, io.bus._sent_positions(target))
+        target[2] += .003
+        with self.assertRaisesRegex(ValueError, "elbow_flex actuator target outside joint limits"):
+            io.driver._check_target(target, io.bus._sent_positions(target))
+
+    def test_policy_state_uses_applied_target(self):
+        io = LocalWeek9(self)
+        io.bus.frozen = True
+        rows, states = [], []
+
+        def action(joint, applied):
+            states.append((joint.value.copy(), applied.value.copy()))
+            return [.2, 0., 0., .4, 0., -.4]
+
+        result = run_stream(io, io.control, action, execute=True, duration=1., applied_state=True,
+                            emit=rows.append, clock=io.clock.monotonic)
+        self.assertEqual(result["reason"], "completed", result)
+        for state, applied in states:
+            np.testing.assert_array_equal(state, applied)
+        last = [row for row in rows if row.get("phase") == "policy"][-1]
+        np.testing.assert_allclose(last["tcp_xyz_m"], tcp_pose(last["measured_rad"])[0])
+        step = np.asarray(last["requested_tcp_xyz_m"]) - tcp_pose(last["applied_rad"])[0]
+        np.testing.assert_allclose(step, [.2 * .008 * 1.6, 0., 0.], atol=1e-9)
+
     def test_prepare_holds_torque_until_policy_ends(self):
         io = LocalWeek9(self, OUTSIDE_START)
         io.driver._worktable = WorktableClearance(0.)
