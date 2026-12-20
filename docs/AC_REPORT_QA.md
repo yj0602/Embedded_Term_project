@@ -420,7 +420,7 @@ flowchart LR
 
 ### 9.2 보고서에서 채울 것
 
-- [x] 공식 Seed 0–9 결과표: `docs/report/A_REPORT_DRAFT.md` 4절
+- [x] 공식 Seed 0–9 결과표: `docs/report/A_REPORT_DRAFT.md` 2절
 - [x] A 보고서 초안(`docs/report/A_REPORT_DRAFT.md`)을 최종 정책 `sensor36_servo2_sac` 수치로 갱신 (12/19, `feature/a-rl`)
 - [ ] B 파트 내용 (이 문서는 A·C 기준이다)
 - [ ] 팀원 이름과 기여표
