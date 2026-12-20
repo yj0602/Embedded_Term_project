@@ -1,0 +1,203 @@
+{
+  "policy": "policies/sensor36_servo2_sac/policy.zip",
+  "control": "policies/sensor36_servo2_sac/policy_control.yaml",
+  "servo": "0.04:6:0:1.3:1",
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "fps": 25,
+  "success": 8,
+  "trials": 10,
+  "success_rate": 0.8,
+  "results": [
+    {
+      "trial": 1,
+      "seed": 0,
+      "start": {
+        "x_m": 0.3082,
+        "y_m": -0.0276,
+        "yaw_deg": -165.2
+      },
+      "success": true,
+      "end_reason": "success",
+      "time_s": 14.85,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": true
+    },
+    {
+      "trial": 2,
+      "seed": 1,
+      "start": {
+        "x_m": 0.3007,
+        "y_m": 0.0541,
+        "yaw_deg": -128.1
+      },
+      "success": true,
+      "end_reason": "success",
+      "time_s": 14.72,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": true
+    },
+    {
+      "trial": 3,
+      "seed": 2,
+      "start": {
+        "x_m": 0.2857,
+        "y_m": -0.0242,
+        "yaw_deg": 113.1
+      },
+      "success": true,
+      "end_reason": "success",
+      "time_s": 14.33,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": true
+    },
+    {
+      "trial": 4,
+      "seed": 3,
+      "start": {
+        "x_m": 0.2751,
+        "y_m": -0.0316,
+        "yaw_deg": 108.5
+      },
+      "success": false,
+      "end_reason": "time_limit",
+      "time_s": 30.0,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": false
+    },
+    {
+      "trial": 5,
+      "seed": 4,
+      "start": {
+        "x_m": 0.3266,
+        "y_m": 0.0014,
+        "yaw_deg": 171.4
+      },
+      "success": true,
+      "end_reason": "success",
+      "time_s": 15.12,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": true
+    },
+    {
+      "trial": 6,
+      "seed": 5,
+      "start": {
+        "x_m": 0.3183,
+        "y_m": 0.037,
+        "yaw_deg": 5.5
+      },
+      "success": true,
+      "end_reason": "success",
+      "time_s": 14.92,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": true
+    },
+    {
+      "trial": 7,
+      "seed": 6,
+      "start": {
+        "x_m": 0.3023,
+        "y_m": -0.0188,
+        "yaw_deg": -47.1
+      },
+      "success": true,
+      "end_reason": "success",
+      "time_s": 14.64,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": true
+    },
+    {
+      "trial": 8,
+      "seed": 7,
+      "start": {
+        "x_m": 0.3075,
+        "y_m": 0.0477,
+        "yaw_deg": 99.2
+      },
+      "success": true,
+      "end_reason": "success",
+      "time_s": 14.56,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": true
+    },
+    {
+      "trial": 9,
+      "seed": 8,
+      "start": {
+        "x_m": 0.2896,
+        "y_m": 0.0585,
+        "yaw_deg": -65.3
+      },
+      "success": true,
+      "end_reason": "success",
+      "time_s": 14.64,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": true
+    },
+    {
+      "trial": 10,
+      "seed": 9,
+      "start": {
+        "x_m": 0.3222,
+        "y_m": -0.0256,
+        "yaw_deg": 37.1
+      },
+      "success": false,
+      "end_reason": "time_limit",
+      "time_s": 30.0,
+      "steady_grasp": true,
+      "lifted": true,
+      "carried": true,
+      "placed": true,
+      "released": true,
+      "is_success": false
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+trial,seed,x_m,y_m,yaw_deg,success,end_reason,time_s
+1,0,0.3082,-0.0276,-165.2,True,success,14.85
+2,1,0.3007,0.0541,-128.1,True,success,14.72
+3,2,0.2857,-0.0242,113.1,True,success,14.33
+4,3,0.2751,-0.0316,108.5,False,time_limit,30.0
+5,4,0.3266,0.0014,171.4,True,success,15.12
+6,5,0.3183,0.037,5.5,True,success,14.92
+7,6,0.3023,-0.0188,-47.1,True,success,14.64
+8,7,0.3075,0.0477,99.2,True,success,14.56
+9,8,0.2896,0.0585,-65.3,True,success,14.64
+10,9,0.3222,-0.0256,37.1,False,time_limit,30.0
