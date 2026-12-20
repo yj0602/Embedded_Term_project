@@ -12,6 +12,7 @@
 | 시뮬레이션, 지연 없음 (확인용 30회) | 4/30 성공 |
 | 실물 (12/19, 현장 육안 판정) | 8회 중 6회 성공 |
 | 공식 시뮬레이션 조건 | 실측 서보 조건 `0.04:6:0:1.3:1` (팀 결정, 2.5절) |
+| 공식 Seed 0–9 (12/20) | **7/10 성공** (4절) |
 
 단계 표기: **정렬 / 안정 파지 / 리프트 / 운반 / 안착 / 해제 / 전체 성공**
 
@@ -182,15 +183,28 @@
 
 ---
 
-## 4. 시뮬레이션 결과 (공식 Seed 0–9, 실측 서보 조건, 영상 촬영 후 작성)
+## 4. 시뮬레이션 결과 (공식 Seed 0–9, 실측 서보 조건 `0.04:6:0:1.3:1`, 12/20 촬영)
 
-| 회차 | Seed | 시작 배치 (X, Y, yaw) | 성공 | 종료 원인 | 시간 |
+| 회차 | Seed | 시작 배치 (X m, Y m, yaw) | 성공 | 종료 원인 | 시간 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 0 | | | | |
-| … | … | | | | |
-| 10 | 9 | | | | |
+| 1 | 0 | 0.308, −0.028, −165.2° | 성공 | success | 14.86 s |
+| 2 | 1 | 0.301, +0.054, −128.1° | 성공 | success | 14.86 s |
+| 3 | 2 | 0.286, −0.024, +113.1° | 실패 | time_limit | 30.00 s |
+| 4 | 3 | 0.275, −0.032, +108.5° | 실패 | time_limit | 30.00 s |
+| 5 | 4 | 0.327, +0.001, +171.4° | 성공 | success | 15.03 s |
+| 6 | 5 | 0.318, +0.037, +5.5° | 성공 | success | 14.92 s |
+| 7 | 6 | 0.302, −0.019, −47.1° | 실패 | time_limit | 30.00 s |
+| 8 | 7 | 0.307, +0.048, +99.2° | 성공 | success | 14.64 s |
+| 9 | 8 | 0.290, +0.059, −65.3° | 성공 | success | 14.63 s |
+| 10 | 9 | 0.322, −0.026, +37.1° | 성공 | success | 15.11 s |
+
+**성공률 7/10 (70%).**
+
+- **실패 분석 (확인).** Seed 2와 3은 들기·운반·안착·그리퍼 해제까지 마쳤고, 마지막 "밑면 전체가 칸 안에서 2초 유지"에서 실패했다. 해제 1초 뒤 큐브 중심은 목표에서 (−7.8, +4.7)·(−7.5, +8.3) mm, 큐브 회전은 32.9°·26.4°였고, 모서리가 칸 밖으로 **0.04·0.10 mm** 나갔다. 정책은 그 뒤 큐브를 고치지 않고 30초까지 머물렀다. Seed 6은 해제 1초 뒤 칸 안(여유 1.0 mm)이었으나 2초 유지에 실패했다(원인 미확인).
+- **원인 (가설).** 두 회차 모두 큐브가 목표보다 로봇 쪽(−X)으로 약 7.5 mm 놓였다. 교사 v11gR은 놓을 때 바깥으로 넘어지는 양(평균 8.5 mm)을 미리 당겨 놓는데, 이 회차들에서는 그만큼 넘어지지 않아 보정이 과했던 것으로 본다. 실물에서도 놓인 위치가 X 375–376 mm(목표 390 mm)로 로봇 쪽이었다(C 기록). 고치려면 보정량을 줄인 교사로 재학습해야 한다.
+- **판정은 바꾸지 않았다.** 과제 기준("밑면 전체가 목표 정사각형 안")을 허용 오차 없이 그대로 적용했다. 같은 조건의 확인용 배치 30회 성공률(80%)과 비교하면 평균보다 1회 낮은 결과다.
 
 영상과 결과표 명령(`source_code`, `--official`이면 실측 서보 조건 `0.04:6:0:1.3:1`이 자동으로 들어감):
-`python -m pick_place_sac.sim_video --policy policies/sensor36_servo2_sac/policy.zip --control policies/sensor36_servo2_sac/policy_control.yaml --calibration policies/sensor36_servo2_sac/calibration.json --seeds 0-9 --official --out outputs/video/official.mp4`
+`python -m pick_place_sac.sim_video --policy policies/sensor36_servo2_sac/policy.zip --control policies/sensor36_servo2_sac/policy_control.yaml --calibration policies/sensor36_servo2_sac/calibration.json --seeds 0-9 --official --out outputs/official_20261220/official_seed0-9.mp4` (12/20 촬영에 쓴 명령, 커밋 35084b4)
 
 그림 다시 만들기: `python docs/report/make_figures.py docs/report/figures` (matplotlib 필요)
